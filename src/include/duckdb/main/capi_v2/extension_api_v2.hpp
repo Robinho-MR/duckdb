@@ -2247,6 +2247,17 @@ typedef struct {
 	DUCKDB_V2_ERROR(*duckdb_v2_index_type_add_strategy)
 	(duckdb_v2_index_type_handle type, DUCKDB_V2_INDEX_STRATEGY_KIND kind, idx_t strategy_id,
 	 duckdb_v2_index_strategy_handle *out_strategy, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_extension_register_log_type)
+	(duckdb_v2_extension_handle extension, duckdb_v2_log_type_handle log_type, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_instance_register_log_type)
+	(duckdb_v2_instance_handle instance, duckdb_v2_log_type_handle log_type, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_log_type_create)
+	(duckdb_v2_factory_handle factory, duckdb_v2_log_type_handle *log_type, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR (*duckdb_v2_log_type_destroy)(duckdb_v2_log_type_handle *log_type);
+	DUCKDB_V2_ERROR(*duckdb_v2_log_type_set_level)
+	(duckdb_v2_log_type_handle log_type, DUCKDB_V2_LOG_LEVEL level, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_log_type_set_name)
+	(duckdb_v2_log_type_handle log_type, const char *name, idx_t name_length, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_copy_from_set_table_function)
 	(duckdb_v2_copy_function_handle function, const char *name, idx_t name_length, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_table_function_bind_get_expected_column_count)
@@ -2257,6 +2268,8 @@ typedef struct {
 	DUCKDB_V2_ERROR(*duckdb_v2_table_function_bind_get_expected_column_type)
 	(duckdb_v2_table_function_bind_info_handle info, idx_t index, duckdb_v2_logical_type_handle *type,
 	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_log_type_set_message_type)
+	(duckdb_v2_log_type_handle log_type, duckdb_v2_logical_type_handle type, duckdb_v2_error_info_handle *err);
 } duckdb_ext_api_v2;
 
 //===--------------------------------------------------------------------===//
@@ -3246,6 +3259,12 @@ inline duckdb_ext_api_v2 CreateAPIv2(void) {
 	result.duckdb_v2_index_strategy_set_function_schema = duckdb_v2_index_strategy_set_function_schema;
 	result.duckdb_v2_index_strategy_set_key_argument = duckdb_v2_index_strategy_set_key_argument;
 	result.duckdb_v2_index_type_add_strategy = duckdb_v2_index_type_add_strategy;
+	result.duckdb_v2_extension_register_log_type = duckdb_v2_extension_register_log_type;
+	result.duckdb_v2_instance_register_log_type = duckdb_v2_instance_register_log_type;
+	result.duckdb_v2_log_type_create = duckdb_v2_log_type_create;
+	result.duckdb_v2_log_type_destroy = duckdb_v2_log_type_destroy;
+	result.duckdb_v2_log_type_set_level = duckdb_v2_log_type_set_level;
+	result.duckdb_v2_log_type_set_name = duckdb_v2_log_type_set_name;
 	result.duckdb_v2_copy_from_set_table_function = duckdb_v2_copy_from_set_table_function;
 	result.duckdb_v2_table_function_bind_get_expected_column_count =
 	    duckdb_v2_table_function_bind_get_expected_column_count;
@@ -3253,6 +3272,7 @@ inline duckdb_ext_api_v2 CreateAPIv2(void) {
 	    duckdb_v2_table_function_bind_get_expected_column_name;
 	result.duckdb_v2_table_function_bind_get_expected_column_type =
 	    duckdb_v2_table_function_bind_get_expected_column_type;
+	result.duckdb_v2_log_type_set_message_type = duckdb_v2_log_type_set_message_type;
 	return result;
 }
 

@@ -13992,6 +13992,193 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_log_sink_destroy(duckdb_v2_log_sink_handl
 /* --- Struct definitions for log sink --- */
 
 /* ============================================================================
+ * MODULE: log type
+ * ============================================================================ */
+
+/* --- Enums for log type --- */
+
+/* --- Struct forward declarations for log type --- */
+
+/* --- Types for log type --- */
+
+/*!
+ * An owned opaque handle to a log type being built. Created with `duckdb_v2_log_type_create()`, configured with
+ * `duckdb_v2_log_type_set_name()`, `duckdb_v2_log_type_set_level()` and `duckdb_v2_log_type_set_message_type()`, made
+ * available with `duckdb_v2_instance_register_log_type()` or `duckdb_v2_extension_register_log_type()`, and destroyed
+ * with `duckdb_v2_log_type_destroy()`.
+ */
+typedef struct _duckdb_v2_log_type {
+	void *internal_ptr;
+} * duckdb_v2_log_type_handle;
+
+/* --- Constants for log type --- */
+
+/* --- Function pointer typedefs for log type --- */
+
+/* --- Functions for log type --- */
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Creates a new log type through a factory.
+ *
+ * The log type starts out with the level `LOG_LEVEL_INFO` and no name: configure it with the setter functions, then
+ * make it available with `duckdb_v2_instance_register_log_type()` or `duckdb_v2_extension_register_log_type()`. The
+ * caller owns the returned handle and must destroy it with `duckdb_v2_log_type_destroy()`, also after registration.
+ *
+ * The log type can only be registered on the instance the factory belongs to.
+ *
+ * history:
+ * - unstable: v2.0.0
+ *
+ * @param factory The factory to create the log type through.
+ * @param log_type On success, receives the newly created log type. Owned by the caller.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_log_type_create(duckdb_v2_factory_handle factory,
+                                                       duckdb_v2_log_type_handle *log_type,
+                                                       duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Sets the name of the log type, which `enable_logging` and the logging functions refer to it by.
+ *
+ * Names are matched case-sensitively. The name is borrowed and copied. Calling this again replaces the previous name. A
+ * name must be set before registration.
+ *
+ * history:
+ * - unstable: v2.0.0
+ *
+ * @param log_type The log type to set the name of.
+ * @param name The name to set. Borrowed and copied.
+ * @param name_length The length of `name` in bytes. `name` must be valid UTF-8, need not be null-terminated, and may be
+ * NULL only when this is 0.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_log_type_set_name(duckdb_v2_log_type_handle log_type, const char *name,
+                                                         idx_t name_length, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Sets the level the entries of the log type are written at.
+ *
+ * An entry below the level the logging configuration allows is dropped. Calling this again replaces the previous level.
+ * The default is `LOG_LEVEL_INFO`.
+ *
+ * history:
+ * - unstable: v2.0.0
+ *
+ * @param log_type The log type to set the level of.
+ * @param level The level to set.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_log_type_set_level(duckdb_v2_log_type_handle log_type, DUCKDB_V2_LOG_LEVEL level,
+                                                          duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Makes the entries of the log type structured, with the fields of a STRUCT type.
+ *
+ * A message written under a structured log type is the text of a value of `type`, as `duckdb_v2_value_to_string()`
+ * renders a STRUCT value, e.g. `{'catalog': lake, 'query': SELECT 1, 'elapsed_ms': 3}`. The logging functions write it
+ * as it is given. `duckdb_logs_parsed('<name>')` casts it to `type` and returns its fields as columns, and
+ * `duckdb_log_types()` reports the log type as structured. A message that does not cast to `type` fails the
+ * `duckdb_logs_parsed` query that reads it, not the call that logged it.
+ *
+ * `type` must be a STRUCT type and is copied. Other nested types are refused: `duckdb_logs_parsed` unnests the parsed
+ * message, which turns the fields of a STRUCT into columns, but a LIST or an ARRAY into one row per element, and a MAP
+ * or a UNION fails to bind.
+ *
+ * The type applies when the log type is registered: a log type that is already registered keeps the type it was
+ * registered with, and calling this afterwards is not an error. Calling this again replaces the previous type. Without
+ * a call, the entries are plain text.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param log_type The log type to set the message type of.
+ * @param type The STRUCT type of the entries. Borrowed for the call only.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_log_type_set_message_type(duckdb_v2_log_type_handle log_type,
+                                                                 duckdb_v2_logical_type_handle type,
+                                                                 duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Registers the log type on the instance, making it known to the logging configuration under its name.
+ *
+ * Registering does not enable any logging by itself. Registration is not transactional, requires a name, and fails when
+ * the name is taken: by a log type DuckDB provides itself or by one registered before. The log type must have been
+ * created through a factory of the same instance. The caller still owns the handle after registration and must destroy
+ * it with `duckdb_v2_log_type_destroy()`, which does not affect the registered log type.
+ *
+ * history:
+ * - unstable: v2.0.0
+ *
+ * @param instance The instance to register on.
+ * @param log_type The log type to register.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_instance_register_log_type(duckdb_v2_instance_handle instance,
+                                                                  duckdb_v2_log_type_handle log_type,
+                                                                  duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Registers the log type on the loading extension's instance, making it known to the logging configuration under its
+ * name.
+ *
+ * Use this from the extension's load callback. Registration follows the rules of
+ * `duckdb_v2_instance_register_log_type()`, and the log type is attributed to the extension.
+ *
+ * history:
+ * - unstable: v2.0.0
+ *
+ * @param extension The loading extension.
+ * @param log_type The log type to register.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_extension_register_log_type(duckdb_v2_extension_handle extension,
+                                                                   duckdb_v2_log_type_handle log_type,
+                                                                   duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Destroys the log type, releasing its resources.
+ *
+ * Null-safe: passing a null pointer or null handle is a no-op. The handle is set to null on return to prevent
+ * double-destruction. Destroying the handle after registration does not affect the registered log type.
+ *
+ * history:
+ * - unstable: v2.0.0
+ *
+ * @param log_type The log type to destroy.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_log_type_destroy(duckdb_v2_log_type_handle *log_type);
+#endif
+
+/* --- Struct definitions for log type --- */
+
+/* ============================================================================
  * MODULE: logical_type
  * ============================================================================ */
 

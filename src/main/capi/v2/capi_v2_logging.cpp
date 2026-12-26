@@ -6,7 +6,7 @@
 namespace duckdb {
 namespace capiv2 {
 
-static LogLevel ConvertLogLevel(DUCKDB_V2_LOG_LEVEL level) {
+LogLevel ConvertLogLevel(DUCKDB_V2_LOG_LEVEL level) {
 	switch (level) {
 	case DUCKDB_V2_LOG_LEVEL_TRACE:
 		return LogLevel::LOG_TRACE;
