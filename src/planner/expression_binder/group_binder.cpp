@@ -58,7 +58,7 @@ ProjectionIndex GroupBinder::ReplaceSelectRef(SelectNode &node, SelectBindState 
 			return ProjectionIndex();
 		}
 		select_list_idx = entry->second;
-		bind_state.group_alias_map[alias_name] = group_index;
+		bind_state.group_alias_map.SetExact(alias_name, group_index);
 		break;
 	}
 	case ExpressionClass::CONSTANT: {
