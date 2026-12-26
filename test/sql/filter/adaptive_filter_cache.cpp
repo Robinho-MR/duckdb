@@ -10,6 +10,8 @@
 #include "duckdb/common/shared_ptr_ipp.hpp"
 #include "duckdb/common/optional.hpp"
 #include "duckdb/common/vector_operations/vector_operations.hpp"
+#include "duckdb/execution/expression_executor.hpp"
+#include "duckdb/planner/expression/bound_operator_expression.hpp"
 #include "duckdb/planner/filter/expression_filter.hpp"
 #include "duckdb/planner/filter/table_filter_functions.hpp"
 #include "duckdb/planner/table_filter_state.hpp"
@@ -925,4 +927,80 @@ TEST_CASE("Constant cached batches preserve adaptive feedback and mandatory pred
 		REQUIRE_THROWS_WITH(cache->FilterConstant(0, count), Catch::Contains("Filter cache outlived its filter state"));
 #endif
 	}
+}
+
+TEST_CASE("A dynamic filter reads the rows of a selected, dictionary or constant input", "[filter][dynamic_filter]") {
+	DuckDB db(nullptr);
+	Connection con(db);
+	auto data = make_shared_ptr<DynamicFilterData>(ExpressionType::COMPARE_LESSTHAN, Value::BIGINT(0));
+	data->SetValue(Value::BIGINT(10));
+	auto dynamic = [&]() -> unique_ptr<Expression> {
+		return CacheFunction(DynamicFilterScalarFun::GetFunction(LogicalType::BIGINT),
+		                     make_uniq<DynamicFilterFunctionData>(data));
+	};
+	// the bound of ORDER BY k NULLS FIRST: its second child is evaluated on the rows the first one rules out
+	auto nulls_first = make_uniq<BoundConjunctionExpression>(
+	    ExpressionType::CONJUNCTION_OR,
+	    make_uniq<BoundOperatorExpression>(ExpressionType::OPERATOR_IS_NULL, LogicalType::BOOLEAN,
+	                                       make_uniq<BoundReferenceExpression>(LogicalType::BIGINT, 0)),
+	    dynamic());
+	auto alone = dynamic();
+
+	Vector source(LogicalType::BIGINT, 8);
+	{
+		auto writer = FlatVector::Writer<int64_t>(source, 8);
+		writer.WriteValue(20);
+		writer.WriteNull();
+		writer.WriteValue(5);
+		writer.WriteValue(30);
+		writer.WriteValue(7);
+		writer.WriteValue(15);
+		writer.WriteValue(3);
+		writer.WriteValue(12);
+	}
+	auto select = [&](const Expression &expression, Vector &input, idx_t count,
+	                  optional_ptr<const SelectionVector> current, idx_t current_count) {
+		DataChunk chunk;
+		chunk.InitializeEmpty({LogicalType::BIGINT});
+		chunk.data[0].Reference(input);
+		chunk.SetCardinality(count);
+		ExpressionExecutor executor(*con.context, expression);
+		SelectionVector selected(STANDARD_VECTOR_SIZE);
+		const auto selected_count = executor.SelectExpression(chunk, selected, current, current_count);
+		vector<idx_t> rows;
+		for (idx_t i = 0; i < selected_count; i++) {
+			rows.push_back(selected.get_index(i));
+		}
+		return rows;
+	};
+
+	// flat, with and without a selection
+	REQUIRE(select(*nulls_first, source, 8, nullptr, 8) == vector<idx_t> {1, 2, 4, 6});
+	REQUIRE(select(*alone, source, 8, nullptr, 8) == vector<idx_t> {2, 4, 6});
+	SelectionVector some(4);
+	some.set_index(0, 0);
+	some.set_index(1, 1);
+	some.set_index(2, 4);
+	some.set_index(3, 6);
+	REQUIRE(select(*nulls_first, source, 8, &some, 4) == vector<idx_t> {1, 4, 6});
+	REQUIRE(select(*alone, source, 8, &some, 4) == vector<idx_t> {4, 6});
+
+	// a dictionary whose selection points past its own rows: 3, 20, NULL, 5, 12, 7
+	SelectionVector order(6);
+	const idx_t positions[] = {6, 0, 1, 2, 7, 4};
+	for (idx_t i = 0; i < 6; i++) {
+		order.set_index(i, positions[i]);
+	}
+	Vector dictionary(LogicalType::BIGINT);
+	dictionary.Slice(source, order, 6);
+	REQUIRE(select(*nulls_first, dictionary, 6, nullptr, 6) == vector<idx_t> {0, 2, 3, 5});
+	REQUIRE(select(*alone, dictionary, 6, nullptr, 6) == vector<idx_t> {0, 3, 5});
+
+	// constants, including NULL
+	Vector five(Value::BIGINT(5), count_t(6));
+	REQUIRE(select(*nulls_first, five, 6, nullptr, 6) == vector<idx_t> {0, 1, 2, 3, 4, 5});
+	REQUIRE(select(*alone, five, 6, nullptr, 6) == vector<idx_t> {0, 1, 2, 3, 4, 5});
+	Vector null_constant(Value(LogicalType::BIGINT), count_t(6));
+	REQUIRE(select(*nulls_first, null_constant, 6, nullptr, 6) == vector<idx_t> {0, 1, 2, 3, 4, 5});
+	REQUIRE(select(*alone, null_constant, 6, nullptr, 6).empty());
 }

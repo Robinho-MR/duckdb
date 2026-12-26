@@ -106,7 +106,8 @@ static idx_t SelectDynamicFilter(Vector &input, ExpressionType comparison_type, 
 		if (!input_data.validity.RowIsValid(idx)) {
 			continue;
 		}
-		auto value = input.GetValue(idx);
+		// GetValue takes the row, not the index into the data the selection of a dictionary points at
+		auto value = input.GetValue(i);
 		if (!DynamicFilterData::CompareValue(comparison_type, constant, value)) {
 			continue;
 		}
