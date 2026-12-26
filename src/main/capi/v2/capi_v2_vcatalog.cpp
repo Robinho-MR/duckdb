@@ -615,8 +615,28 @@ class CV2VCatalogTableCreateInfo;
 //----------------------------------------------------------------------------------------------------------------------
 class CV2VirtualCatalog final : public Catalog {
 public:
-	CV2VirtualCatalog(AttachedDatabase &db, CV2VCatalogDefinition definition_p, string path_p)
-	    : Catalog(db), definition(std::move(definition_p)), path(std::move(path_p)) {
+	CV2VirtualCatalog(AttachedDatabase &db, CV2VCatalogDefinition definition_p, string path_p,
+	                  unordered_map<string, Value> attach_options_p)
+	    : Catalog(db), definition(std::move(definition_p)), path(std::move(path_p)),
+	      attach_options(std::move(attach_options_p)) {
+	}
+
+	//! ATTACH OR REPLACE attaches again when an option the attach callback saw changed
+	bool HasConflictingAttachOptions(const string &path_p, const AttachOptions &options) override {
+		if (Catalog::HasConflictingAttachOptions(path_p, options)) {
+			return true;
+		}
+		if (attach_options.size() != options.options.size()) {
+			return true;
+		}
+		for (auto &entry : options.options) {
+			auto existing = attach_options.find(entry.first);
+			if (existing == attach_options.end() || existing->second.type() != entry.second.type() ||
+			    existing->second.ToString() != entry.second.ToString()) {
+				return true;
+			}
+		}
+		return false;
 	}
 
 	void Initialize(bool load_builtin) override {
@@ -734,6 +754,8 @@ public:
 public:
 	const CV2VCatalogDefinition definition;
 	const string path;
+	//! The options of the ATTACH that created this catalog
+	const unordered_map<string, Value> attach_options;
 
 private:
 	void DropSchema(ClientContext &context, DropInfo &info) override;
@@ -4816,7 +4838,7 @@ static unique_ptr<Catalog> AttachVCatalog(optional_ptr<StorageExtensionInfo> sto
                                           AttachOptions &options) {
 	auto &definition = static_cast<CV2VCatalogStorageInfo &>(*storage_info).definition;
 	// Created first, so the callback receives it; a failed ATTACH destroys it, and with it the catalog state
-	auto catalog = make_uniq<CV2VirtualCatalog>(db, definition, info.path);
+	auto catalog = make_uniq<CV2VirtualCatalog>(db, definition, info.path, options.options);
 	CV2VCatalogAttachInfo attach_info(*catalog, name, info.path, options.access_mode == AccessMode::READ_ONLY,
 	                                  options.options);
 	CV2CallbackContext callback_context(context);

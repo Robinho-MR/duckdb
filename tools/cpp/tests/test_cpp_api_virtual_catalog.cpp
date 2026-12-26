@@ -40,6 +40,7 @@ struct MemObserved {
 	std::string user_data_tag;
 
 	int live_databases = 0;
+	int databases_constructed = 0;
 	int live_transactions = 0;
 	int begins = 0;
 	int commits = 0;
@@ -334,6 +335,7 @@ public:
 		schemas["main"] = std::move(main);
 		// Counted once constructed: a constructor that throws has no destructor to count it down again.
 		observed.live_databases++;
+		observed.databases_constructed++;
 	}
 
 	~MemDatabase() override {
@@ -2803,4 +2805,37 @@ TEST_CASE("Stable C++API: virtual catalog renames views", "[cpp_api][cpp_api_vca
 	// What the schema throws is the error of the statement
 	REQUIRE_THROWS_WITH(conn.Execute("ALTER VIEW mem.main.renamed RENAME TO other").Drain(),
 	                    Catch::Matchers::Contains("cannot rebuild view renamed"));
+
+TEST_CASE("Stable C++API: ATTACH OR REPLACE attaches a virtual catalog again when its options change",
+          "[cpp_api][cpp_api_vcatalog]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	RegisterMem(conn);
+
+	conn.Execute("ATTACH 'somewhere' AS mem (TYPE vmem, rows 5)").Drain();
+	REQUIRE(observed.databases_constructed == 1);
+	REQUIRE(QueryBigint(conn, "SELECT count(*) FROM mem.numbers") == 5);
+
+	// the same path and options keep the attached database
+	conn.Execute("ATTACH OR REPLACE 'somewhere' AS mem (TYPE vmem, rows 5)").Drain();
+	REQUIRE(observed.databases_constructed == 1);
+
+	// a changed option attaches again, and the new database sees it
+	conn.Execute("ATTACH OR REPLACE 'somewhere' AS mem (TYPE vmem, rows 7)").Drain();
+	REQUIRE(observed.databases_constructed == 2);
+	REQUIRE(observed.live_databases == 1);
+	REQUIRE(observed.option_rows == 7);
+	REQUIRE(QueryBigint(conn, "SELECT count(*) FROM mem.numbers") == 7);
+
+	// an added or a removed option does too
+	conn.Execute("ATTACH OR REPLACE 'somewhere' AS mem (TYPE vmem, rows 7, default_schema 'main')").Drain();
+	REQUIRE(observed.databases_constructed == 3);
+	conn.Execute("ATTACH OR REPLACE 'somewhere' AS mem (TYPE vmem)").Drain();
+	REQUIRE(observed.databases_constructed == 4);
+	REQUIRE(QueryBigint(conn, "SELECT count(*) FROM mem.numbers") == 3);
+	REQUIRE(observed.live_databases == 1);
+
+	// ATTACH IF NOT EXISTS keeps the attached database whatever its options
+	conn.Execute("ATTACH IF NOT EXISTS 'somewhere' AS mem (TYPE vmem, rows 9)").Drain();
+	REQUIRE(observed.databases_constructed == 4);
 }
