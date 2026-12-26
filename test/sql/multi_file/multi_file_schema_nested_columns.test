@@ -1,0 +1,110 @@
+# name: test/sql/multi_file/multi_file_schema_nested_columns.test
+# description: A schema maps the elements of a LIST and the entries of a MAP of the files of read_csv and read_json
+# group: [multi_file]
+
+require json
+
+statement ok
+COPY (SELECT * FROM (VALUES (1, [1, 2]), (2, []), (3, NULL), (4, [NULL, 4])) t(id, l)) TO '{TEMP_DIR}/nested_1.csv'
+
+statement ok
+COPY (SELECT 5 AS id, [5] AS l) TO '{TEMP_DIR}/nested_2.csv'
+
+statement ok
+COPY (SELECT * FROM (VALUES
+	(1, [1, 2], MAP {'k': [5, 6]}, {'names': ['a', 'b'], 'items': [{'x': 1}, NULL]}),
+	(2, [], MAP {'j': []}, {'names': [], 'items': []}),
+	(3, NULL, NULL, NULL)
+) t(id, l, m, s)) TO '{TEMP_DIR}/nested_1.json'
+
+statement ok
+COPY (SELECT 4 AS id, [4] AS l, MAP {'i': [NULL]} AS m, {'names': ['c'], 'items': [{'x': 4}]} AS s) TO '{TEMP_DIR}/nested_2.json'
+
+# the element of a LIST in a CSV file, whatever the schema calls it
+foreach element list array element
+
+query II
+SELECT id, l
+FROM read_csv('{TEMP_DIR}/nested_*.csv', columns = {'id': 'INTEGER', 'l': 'INTEGER[]'}, schema = MAP {
+	'id': {name: 'id', type: 'INTEGER', default_value: NULL, children: NULL},
+	'l': {name: 'l', type: 'INTEGER[]', default_value: NULL, children: MAP {
+		'${element}': {name: 'element', type: 'INTEGER', default_value: 42, children: NULL}}}})
+ORDER BY id
+----
+1	[1, 2]
+2	[]
+3	NULL
+4	[NULL, 4]
+5	[5]
+
+endloop
+
+# a LIST, a MAP of LISTs, and LISTs of a STRUCT in JSON files
+query IIII
+SELECT id, l, m, s
+FROM read_json('{TEMP_DIR}/nested_*.json',
+	columns = {'id': 'INTEGER', 'l': 'INTEGER[]', 'm': 'MAP(VARCHAR, INTEGER[])', 's': 'STRUCT(names VARCHAR[], items STRUCT(x INTEGER)[])'},
+	schema = MAP {
+	'id': {name: 'id', type: 'INTEGER', default_value: NULL, children: NULL},
+	'l': {name: 'l', type: 'INTEGER[]', default_value: NULL, children: MAP {
+		'list': {name: 'element', type: 'INTEGER', default_value: 42, children: NULL}}},
+	'm': {name: 'm', type: 'MAP(VARCHAR, INTEGER[])', default_value: NULL, children: MAP {
+		'key': {name: 'key', type: 'VARCHAR', default_value: NULL, children: NULL},
+		'value': {name: 'value', type: 'INTEGER[]', default_value: NULL, children: MAP {
+			'element': {name: 'element', type: 'INTEGER', default_value: 42, children: NULL}}}}},
+	's': {name: 's', type: 'STRUCT(names VARCHAR[], items STRUCT(x INTEGER)[])', default_value: NULL, children: MAP {
+		'names': {name: 'names', type: 'VARCHAR[]', default_value: NULL, children: MAP {
+			'array': {name: 'element', type: 'VARCHAR', default_value: NULL, children: NULL}}},
+		'items': {name: 'items', type: 'STRUCT(x INTEGER)[]', default_value: NULL, children: MAP {
+			'list': {name: 'element', type: 'STRUCT(x INTEGER)', default_value: NULL, children: MAP {
+				'x': {name: 'x', type: 'INTEGER', default_value: 42, children: NULL}}}}}}}})
+ORDER BY id
+----
+1	[1, 2]	{k=[5, 6]}	{'names': [a, b], 'items': [{'x': 1}, NULL]}
+2	[]	{j=[]}	{'names': [], 'items': []}
+3	NULL	NULL	NULL
+4	[4]	{i=[NULL]}	{'names': [c], 'items': [{'x': 4}]}
+
+# a field the files do not have gets its default, also inside the elements of a LIST
+query II
+SELECT id, s
+FROM read_json('{TEMP_DIR}/nested_*.json',
+	columns = {'id': 'INTEGER', 's': 'STRUCT(items STRUCT(x INTEGER)[])'},
+	schema = MAP {
+	'id': {name: 'id', type: 'INTEGER', default_value: NULL, children: NULL},
+	's': {name: 's', type: 'STRUCT(items STRUCT(x INTEGER, y INTEGER)[])', default_value: NULL, children: MAP {
+		'items': {name: 'items', type: 'STRUCT(x INTEGER, y INTEGER)[]', default_value: NULL, children: MAP {
+			'list': {name: 'element', type: 'STRUCT(x INTEGER, y INTEGER)', default_value: NULL, children: MAP {
+				'x': {name: 'x', type: 'INTEGER', default_value: NULL, children: NULL},
+				'y': {name: 'y', type: 'INTEGER', default_value: 7, children: NULL}}}}}}}})
+ORDER BY id
+----
+1	{'items': [{'x': 1, 'y': 7}, NULL]}
+2	{'items': []}
+3	NULL
+4	{'items': [{'x': 4, 'y': 7}]}
+
+# union_by_name maps the nested columns of files with different columns
+statement ok
+COPY (SELECT 6 AS id, 'six' AS extra) TO '{TEMP_DIR}/nested_3.json'
+
+query III
+SELECT id, l, extra
+FROM read_json(['{TEMP_DIR}/nested_1.json', '{TEMP_DIR}/nested_3.json'], union_by_name = true)
+ORDER BY id
+----
+1	[1, 2]	NULL
+2	[]	NULL
+3	NULL	NULL
+6	NULL	six
+
+query II
+SELECT id, l
+FROM read_csv(['{TEMP_DIR}/nested_1.csv', '{TEMP_DIR}/nested_2.csv'], union_by_name = true, types = {'l': 'INTEGER[]'})
+ORDER BY id
+----
+1	[1, 2]
+2	[]
+3	NULL
+4	[NULL, 4]
+5	[5]
