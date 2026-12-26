@@ -91,6 +91,8 @@ public:
 	                                                      const ColumnIndex &column_index);
 	//! Whether the statistics prove that an expression is NULL in every row of a non-empty input
 	static bool HasNoValidValue(optional_ptr<const BaseStatistics> stats);
+	//! Whether a child can be dropped from the plan based on its NULL statistics
+	static bool CanDropChild(const Expression &child);
 	//! Compare two sets of statistics and return whether the comparison is always true or false
 	static FilterPropagateResult PropagateComparison(const BaseStatistics &left, const BaseStatistics &right,
 	                                                 ExpressionType comparison);
@@ -204,6 +206,7 @@ private:
 	//! Run a comparison between the statistics and the table filter; returns the prune result
 	unique_ptr<BaseStatistics> PropagateExpression(BoundAggregateExpression &expr, unique_ptr<Expression> &expr_ptr);
 	unique_ptr<BaseStatistics> PropagateBetween(BoundFunctionExpression &expr, unique_ptr<Expression> &expr_ptr);
+	unique_ptr<BaseStatistics> PropagateCoalesce(BoundFunctionExpression &expr, unique_ptr<Expression> &expr_ptr);
 	unique_ptr<BaseStatistics> PropagateExpression(BoundCaseExpression &expr, unique_ptr<Expression> &expr_ptr);
 	unique_ptr<BaseStatistics> PropagateExpression(BoundConjunctionExpression &expr, unique_ptr<Expression> &expr_ptr);
 	unique_ptr<BaseStatistics> PropagateExpression(BoundFunctionExpression &expr, unique_ptr<Expression> &expr_ptr);
