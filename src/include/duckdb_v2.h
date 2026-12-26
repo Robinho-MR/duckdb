@@ -24075,7 +24075,11 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_set_user_data(duckdb_v2_vcatalog
  * The callback reads the path and options of the `ATTACH` through the attach info, opens what the database needs, and
  * sets the catalog state the other callbacks of the database receive, via
  * `duckdb_v2_vcatalog_attach_set_catalog_state()`. Reporting an error fails the `ATTACH`. So does an option the
- * callback did not read, which is reported as unrecognized. An attach callback must be set before registration.
+ * callback did not read, which is reported as unrecognized.
+ *
+ * `ATTACH OR REPLACE` of a name that is already attached keeps the attached database only when the path, the type and
+ * every option are the same; otherwise it detaches that database and invokes the callback again. `ATTACH IF NOT EXISTS`
+ * always keeps it. An attach callback must be set before registration.
  *
  * history:
  * - unstable: v2.1.0
