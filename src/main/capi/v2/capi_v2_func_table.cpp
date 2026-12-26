@@ -1,3 +1,4 @@
+#include "duckdb/function/table_function_input.hpp"
 #include "duckdb/main/capi_v2/capi_v2_internal.hpp"
 #include "duckdb/main/capi_v2/capi_v2_data_source_internal.hpp"
 #include "duckdb/main/capi_v2/capi_v2_function_internal.hpp"
@@ -17,6 +18,7 @@
 #include "duckdb/parser/parser.hpp"
 #include "duckdb/parser/statement/select_statement.hpp"
 #include "duckdb/parser/tableref/subqueryref.hpp"
+#include "duckdb/function/table_function_input.hpp"
 
 namespace duckdb::capiv2 {
 
