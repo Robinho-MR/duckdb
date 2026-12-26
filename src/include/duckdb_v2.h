@@ -11426,6 +11426,10 @@ duckdb_v2_aggregate_function_stats_get_result_stats(duckdb_v2_aggregate_function
  * database. The caller still owns the handle after registration and must destroy it with
  * `duckdb_v2_aggregate_function_destroy()`, which does not affect the registered function.
  *
+ * Registering under a name that already has an aggregate function adds the signature as an overload of it, so an
+ * aggregate with several signatures is registered once per signature. A signature that is already registered under the
+ * name is refused, with an error that names the function.
+ *
  * history:
  * - unstable: v2.0.0
  *
@@ -11449,6 +11453,10 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_connection_register_aggregate_function(
  * the concrete type per call site. The aggregate function must have been created through a factory of the same
  * database. The caller still owns the handle after registration and must destroy it with
  * `duckdb_v2_aggregate_function_destroy()`, which does not affect the registered function.
+ *
+ * Registering under a name that already has an aggregate function adds the signature as an overload of it, so an
+ * aggregate with several signatures is registered once per signature. A signature that is already registered under the
+ * name is refused, with an error that names the function.
  *
  * history:
  * - unstable: v2.0.0
