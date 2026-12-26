@@ -285,7 +285,7 @@ int64_t MultiFileQueryI64(duckdb_v2_connection_handle conn, const std::string &s
 }
 
 // Registers c_kv, a multi-file function over a single-file function that names its column after its file
-void RegisterKv(EnvFixture &fx, bool combine, idx_t sample_files) {
+void RegisterKv(EnvFixture &fx, bool combine, idx_t sample_files = 1) {
 	auto varchar = MakeType(fx.factory, DUCKDB_V2_LOGICAL_TYPE_ID_VARCHAR);
 	duckdb_v2_table_function_handle single = nullptr;
 	REQUIRE(duckdb_v2_table_function_create(fx.factory, &single, nullptr) == DUCKDB_V2_ERROR_NONE);
@@ -331,7 +331,7 @@ void RegisterKv(EnvFixture &fx, bool combine, idx_t sample_files) {
 TEST_CASE("V2 multi-file: the other files are bound against the schema of the first by default",
           "[capi_v2][multi_file_function]") {
 	EnvFixture fx;
-	RegisterKv(fx, false, 1);
+	RegisterKv(fx, false);
 	KvFiles files;
 	ResetObserved();
 
@@ -347,12 +347,14 @@ TEST_CASE("V2 multi-file: the other files are bound against the schema of the fi
 TEST_CASE("V2 multi-file: the combine schema callback declares the schema of the scan",
           "[capi_v2][multi_file_function]") {
 	EnvFixture fx;
-	RegisterKv(fx, true, 8);
+	RegisterKv(fx, true);
 	KvFiles files;
 	ResetObserved();
 
-	REQUIRE(MultiFileQueryI64(fx.conn, "SELECT sum(a + b + c)::BIGINT FROM c_kv('" + files.Glob() + "')") == 3);
-	REQUIRE(MultiFileQueryI64(fx.conn, "SELECT sum(c)::BIGINT FROM c_kv('" + files.Glob() + "')") == 1);
+	REQUIRE(MultiFileQueryI64(fx.conn, "SELECT sum(a + b + c)::BIGINT FROM c_kv('" + files.Glob() +
+	                                       "', maximum_sample_files = 8)") == 3);
+	REQUIRE(MultiFileQueryI64(fx.conn, "SELECT sum(c)::BIGINT FROM c_kv('" + files.Glob() +
+	                                       "', maximum_sample_files = 8)") == 1);
 	REQUIRE(combine_calls >= 1);
 	REQUIRE(combine_files == 3);
 	REQUIRE(combine_by_name_columns == 3);
@@ -362,19 +364,35 @@ TEST_CASE("V2 multi-file: the combine schema callback declares the schema of the
 	REQUIRE(oob_rc_count >= 3);
 }
 
-TEST_CASE("V2 multi-file: sampling setters and argument validation", "[capi_v2][multi_file_function]") {
+TEST_CASE("V2 multi-file: the function sets the default number of sampled files", "[capi_v2][multi_file_function]") {
+	EnvFixture fx;
+	RegisterKv(fx, true, 8);
+	KvFiles files;
+
+	// the default samples every file
+	ResetObserved();
+	REQUIRE(MultiFileQueryI64(fx.conn, "SELECT sum(a + b + c)::BIGINT FROM c_kv('" + files.Glob() + "')") == 3);
+	REQUIRE(combine_calls >= 1);
+	REQUIRE(combine_files == 3);
+
+	// the option of a call overrides the default
+	ResetObserved();
+	REQUIRE(MultiFileQueryI64(fx.conn, "SELECT count(*) FROM c_kv('" + files.Glob() + "', maximum_sample_files = 1)") ==
+	        3);
+	REQUIRE(combine_calls == 0);
+	ResetObserved();
+	REQUIRE(MultiFileQueryI64(fx.conn, "SELECT count(*) FROM c_kv('" + files.Glob() + "', maximum_sample_files = 2)") ==
+	        3);
+	REQUIRE(combine_files == 2);
+}
+
+TEST_CASE("V2 multi-file: sampling setter and combine schema argument validation", "[capi_v2][multi_file_function]") {
 	EnvFixture fx;
 	duckdb_v2_multi_file_function_handle multi = nullptr;
 	REQUIRE(duckdb_v2_multi_file_function_create(fx.factory, &multi, nullptr) == DUCKDB_V2_ERROR_NONE);
-
 	REQUIRE(duckdb_v2_multi_file_function_set_maximum_sample_files(multi, 0, nullptr) == DUCKDB_V2_ERROR_INPUT_INVALID);
 	REQUIRE(duckdb_v2_multi_file_function_set_maximum_sample_files(nullptr, 4, nullptr) != DUCKDB_V2_ERROR_NONE);
 	REQUIRE(duckdb_v2_multi_file_function_set_maximum_sample_files(multi, 4, nullptr) == DUCKDB_V2_ERROR_NONE);
-	REQUIRE(duckdb_v2_multi_file_function_set_sample_files_parameter(multi, "maximum_sample_files", 20, nullptr) ==
-	        DUCKDB_V2_ERROR_NONE);
-	REQUIRE(duckdb_v2_multi_file_function_set_sample_files_parameter(multi, nullptr, 3, nullptr) !=
-	        DUCKDB_V2_ERROR_NONE);
-	REQUIRE(duckdb_v2_multi_file_function_set_sample_files_parameter(nullptr, "x", 1, nullptr) != DUCKDB_V2_ERROR_NONE);
 	duckdb_v2_multi_file_function_destroy(&multi);
 
 	duckdb_v2_table_function_handle function = nullptr;

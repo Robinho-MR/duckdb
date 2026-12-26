@@ -233,15 +233,6 @@ bool JSONScan::ParseOption(Context &context, const string &key, const Value &val
 		}
 		return true;
 	}
-	if (key == "maximum_sample_files") {
-		auto arg = ValueToBigInt(context, value);
-		if (arg == -1 || arg > 0) {
-			// the multi-file function samples the files (SetSampleFilesParameter)
-			return true;
-		}
-		throw BinderException("read_json \"maximum_sample_files\" parameter must be positive, or -1 to remove "
-		                      "the limit on the number of files used to sample \"sample_size\" rows.");
-	}
 	if (key == "convert_strings_to_integers") {
 		options.convert_strings_to_integers = ValueToBool(context, value);
 		return true;
@@ -944,7 +935,6 @@ static const JSONNamedParameter READ_JSON_PARAMETERS[] = {{"columns", "ANY"},
                                                           {"timestamp_format", "VARCHAR"},
                                                           {"records", "ANY"},
                                                           {"array", "BOOLEAN"},
-                                                          {"maximum_sample_files", "BIGINT"},
                                                           {"case_insensitive_keys", "BOOLEAN"}};
 static const JSONNamedParameter AUTO_DETECT_PARAMETERS[] = {{"maximum_depth", "BIGINT"},
                                                             {"field_appearance_threshold", "DOUBLE"},
@@ -1007,7 +997,6 @@ static void RegisterMultiFileFunctions(Extension &extension, Context &context, c
 		function.SetReaderType("JSON");
 		// the schema is determined by combining the schemas of up to 32 files
 		function.SetMaximumSampleFiles(32);
-		function.SetSampleFilesParameter("maximum_sample_files");
 		function.SetFileExtension("json");
 		extension.Register(function);
 	}

@@ -2191,54 +2191,22 @@ functions:
 
   multi_file_function_set_maximum_sample_files:
     lifecycle:
-      - ["unstable", "v2.0.0", "2026-11-10"]
+      - ["unstable", "v2.0.0", "2026-12-26"]
     description: |
       Sets how many files the function samples by default to determine the schema of a scan.
 
       Optional: without it only the first file is sampled. The single-file function is bound for each of the sampled
       files and, when it has a combine schema callback (see `[[table_function_set_combine_schema_callback]]`), the
-      schemas of the files are combined with it. The maximum `idx_t` samples all files; the count must be at least 1. A
-      named parameter of the single-file function can override it per call, see
-      `[[multi_file_function_set_sample_files_parameter]]`.
+      schemas of the files are combined with it. The multi-file function declares the `maximum_sample_files` and
+      `files_to_sniff` parameters itself: a call that passes `maximum_sample_files` samples that many files instead of
+      this default. The count must be at least 1; the maximum `idx_t` samples all files.
     parameters:
       function:
         type: multi_file_function
         description: The function to set the number of sampled files of.
       count:
         type: idx
-        description: The number of files to sample.
-      err:
-        type: error_info
-        indirection: 1
-        description: Optional. On failure, receives an opaque info handle the caller must destroy via
-          `[[error_info_destroy]]`.
-    return_type: ERROR
-
-  multi_file_function_set_sample_files_parameter:
-    lifecycle:
-      - ["unstable", "v2.0.0", "2026-11-10"]
-    description: |
-      Sets the name of the named parameter of the single-file function that sets how many files are sampled to determine
-      the schema of a scan.
-
-      Optional. A call that passes the parameter samples that many files instead of the default (see
-      `[[multi_file_function_set_maximum_sample_files]]`); a value that is not usable as a count is left to the
-      single-file function to report when it binds. The parameter is still forwarded to the single-file function as
-      given. The name is borrowed and copied.
-    parameters:
-      function:
-        type: multi_file_function
-        description: The function to set the sample files parameter of.
-      name:
-        type: char
-        indirection: 1
-        const: true
-        kind: IN
-        description: The name of the named parameter. Borrowed and copied.
-      name_length:
-        type: idx
-        description: The length of `name` in bytes. `name` need not be null-terminated and may be NULL only when this is
-          0.
+        description: The number of files to sample by default.
       err:
         type: error_info
         indirection: 1

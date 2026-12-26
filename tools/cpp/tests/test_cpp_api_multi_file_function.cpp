@@ -166,15 +166,12 @@ private:
 	fs::path directory;
 };
 
-void RegisterKv(Connection &conn, bool combine, idx_t sample_files, bool sample_parameter,
-                bool register_single = true) {
+void RegisterKv(Connection &conn, bool combine, bool register_single = true, idx_t sample_files = 1) {
 	auto &factory = conn.GetFactory();
 	auto single = TableFunction::Create(factory);
 	single.SetName("cpp_kv_single");
 	single.WithSignature([&](FunctionSignature &sig) {
 		sig.AddParameter("file", factory.CreateType(LogicalTypeId::ANY), FunctionParameterKind::POSITIONAL_ONLY);
-		sig.AddParameter("sample", factory.ParseType("BIGINT"), Value::CreateNull(factory, factory.ParseType("BIGINT")),
-		                 FunctionParameterKind::NAMED_ONLY);
 	});
 	single.SetBindCallback(KvBindCallback)
 	    .SetInitGlobalCallback(KvInitGlobal)
@@ -193,9 +190,6 @@ void RegisterKv(Connection &conn, bool combine, idx_t sample_files, bool sample_
 	multi.SetName("cpp_kv").SetFileExtension("kv");
 	if (sample_files > 1) {
 		multi.SetMaximumSampleFiles(sample_files);
-	}
-	if (sample_parameter) {
-		multi.SetSampleFilesParameter("sample");
 	}
 	conn.Register(multi);
 }
@@ -220,7 +214,7 @@ TEST_CASE("Stable C++API: multi-file function binds the other files against the 
           "[cpp_api][multi_file]") {
 	auto db = Instance(":memory:");
 	auto conn = db.Connect();
-	RegisterKv(conn, false, 1, false);
+	RegisterKv(conn, false);
 	KvFiles files;
 	ResetObserved();
 
@@ -236,12 +230,13 @@ TEST_CASE("Stable C++API: multi-file function binds the other files against the 
 TEST_CASE("Stable C++API: multi-file function combines the schemas of the sampled files", "[cpp_api][multi_file]") {
 	auto db = Instance(":memory:");
 	auto conn = db.Connect();
-	RegisterKv(conn, true, 8, false);
+	RegisterKv(conn, true);
 	KvFiles files;
 	ResetObserved();
 
 	// the combined columns, sorted by the callback, are the schema every file is read with
-	REQUIRE(CollectKvRow(conn.Execute("SELECT a, b, c, d FROM cpp_kv('" + files.Glob() + "') ORDER BY a DESC, b DESC"),
+	REQUIRE(CollectKvRow(conn.Execute("SELECT a, b, c, d FROM cpp_kv('" + files.Glob() +
+	                                  "', maximum_sample_files = 8) ORDER BY a DESC, b DESC"),
 	                     4) == std::vector<int64_t> {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 1});
 	REQUIRE(combine_calls == 1);
 	REQUIRE(combine_files == 3);
@@ -259,38 +254,66 @@ TEST_CASE("Stable C++API: multi-file function combines the schemas of the sample
 	REQUIRE(combine_union_by_name);
 }
 
-TEST_CASE("Stable C++API: multi-file function samples the files its parameter names", "[cpp_api][multi_file]") {
+TEST_CASE("Stable C++API: multi-file function samples the number of files its option names", "[cpp_api][multi_file]") {
 	auto db = Instance(":memory:");
 	auto conn = db.Connect();
-	RegisterKv(conn, true, 1, true);
+	RegisterKv(conn, true);
 	KvFiles files;
 
-	// without the parameter only the first file is sampled: there is nothing to combine
+	// without the option only the first file is sampled: there is nothing to combine
 	ResetObserved();
 	REQUIRE(CollectKvRow(conn.Execute("SELECT * FROM cpp_kv('" + files.Glob() + "')"), 1).size() == 3);
 	REQUIRE(combine_calls == 0);
 
 	ResetObserved();
-	REQUIRE(CollectKvRow(conn.Execute("SELECT b FROM cpp_kv('" + files.Glob() + "', sample = 2) ORDER BY b"), 1) ==
-	        std::vector<int64_t> {0, 0, 1});
+	REQUIRE(
+	    CollectKvRow(conn.Execute("SELECT b FROM cpp_kv('" + files.Glob() + "', maximum_sample_files = 2) ORDER BY b"),
+	                 1) == std::vector<int64_t> {0, 0, 1});
 	REQUIRE(combine_calls == 1);
 	REQUIRE(combine_files == 2);
 
 	ResetObserved();
-	REQUIRE(CollectKvRow(conn.Execute("SELECT d FROM cpp_kv('" + files.Glob() + "', sample = -1) ORDER BY d"), 1) ==
+	REQUIRE(
+	    CollectKvRow(conn.Execute("SELECT d FROM cpp_kv('" + files.Glob() + "', maximum_sample_files = -1) ORDER BY d"),
+	                 1) == std::vector<int64_t> {0, 0, 1});
+	REQUIRE(combine_calls == 1);
+	REQUIRE(combine_files == 3);
+}
+
+TEST_CASE("Stable C++API: multi-file function sets its default number of sampled files", "[cpp_api][multi_file]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	RegisterKv(conn, true, true, 8);
+	KvFiles files;
+
+	// the default samples every file
+	ResetObserved();
+	REQUIRE(CollectKvRow(conn.Execute("SELECT d FROM cpp_kv('" + files.Glob() + "') ORDER BY d"), 1) ==
 	        std::vector<int64_t> {0, 0, 1});
 	REQUIRE(combine_calls == 1);
 	REQUIRE(combine_files == 3);
+
+	// the option of a call overrides the default
+	ResetObserved();
+	REQUIRE(CollectKvRow(conn.Execute("SELECT * FROM cpp_kv('" + files.Glob() + "', maximum_sample_files = 1)"), 1)
+	            .size() == 3);
+	REQUIRE(combine_calls == 0);
+	ResetObserved();
+	REQUIRE(
+	    CollectKvRow(conn.Execute("SELECT b FROM cpp_kv('" + files.Glob() + "', maximum_sample_files = 2) ORDER BY b"),
+	                 1) == std::vector<int64_t> {0, 0, 1});
+	REQUIRE(combine_files == 2);
 }
 
 TEST_CASE("Stable C++API: multi-file function over an unregistered single-file function", "[cpp_api][multi_file]") {
 	auto db = Instance(":memory:");
 	auto conn = db.Connect();
-	RegisterKv(conn, true, 8, false, false);
+	RegisterKv(conn, true, false);
 	KvFiles files;
 	ResetObserved();
 
-	REQUIRE(CollectKvRow(conn.Execute("SELECT a, b, c, d FROM cpp_kv('" + files.Glob() + "') ORDER BY a DESC, b DESC"),
+	REQUIRE(CollectKvRow(conn.Execute("SELECT a, b, c, d FROM cpp_kv('" + files.Glob() +
+	                                  "', maximum_sample_files = 8) ORDER BY a DESC, b DESC"),
 	                     4) == std::vector<int64_t> {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 1});
 	REQUIRE(combine_calls == 1);
 	// the single-file function is not callable on its own, nor listed

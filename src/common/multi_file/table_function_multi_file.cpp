@@ -522,15 +522,7 @@ bool TableFunctionMultiFileWrapper::ParseNamedParameter(const Identifier &key, c
 
 bool TableFunctionMultiFileWrapper::ParseOption(ClientContext &context, const Identifier &key, const Value &val,
                                                 MultiFileOptions &file_options, BaseFileReaderOptions &options_p) {
-	if (!ParseNamedParameter(key, val, options_p.Cast<TableFunctionFileReaderOptions>())) {
-		return false;
-	}
-	if (!settings.sample_files_parameter.empty() && key == settings.sample_files_parameter) {
-		// this parameter of the wrapped function also sets how many files are sampled to determine the schema - a
-		// value we cannot use is left to the function to report, in its own words, when it binds
-		file_options.TrySetMaximumSampleFiles(context.GetContext(), val);
-	}
-	return true;
+	return ParseNamedParameter(key, val, options_p.Cast<TableFunctionFileReaderOptions>());
 }
 
 bool TableFunctionMultiFileWrapper::ParseCopyOption(ClientContext &context, const Identifier &key,
@@ -997,8 +989,7 @@ TableFunction TableFunctionMultiFileWrapper::CreateFunction(TableFunction single
 	// the multi-file reader takes its own options, so a keyword-only parameter of that name would never be passed on
 	for (idx_t i = 0; i < wrapped_signature.GetParameterCount(); i++) {
 		auto &param = wrapped_signature.GetParameter(i);
-		if (param.GetKind() == FunctionParameterKind::KEYWORD_ONLY && MultiFileReader::IsOption(param.GetName()) &&
-		    param.GetName() != settings.sample_files_parameter) {
+		if (param.GetKind() == FunctionParameterKind::KEYWORD_ONLY && MultiFileReader::IsOption(param.GetName())) {
 			throw InvalidInputException("Table function %s cannot be wrapped in multi-file function %s: its named-only "
 			                            "parameter %s clashes with the multi-file option of that name",
 			                            single_file_function.name, result.name, param.GetName());
@@ -1026,6 +1017,10 @@ TableFunction TableFunctionMultiFileWrapper::CreateFunction(TableFunction single
 	if (has_keyword_parameters) {
 		signature.ExtendTypedKwargs([&](TypedKwargs &options) { options = options.Merge(keyword_parameters); });
 	}
+	// the number of files sampled to determine the schema is an option of the multi-file function
+	signature.ExtendTypedKwargs([](TypedKwargs &options) {
+		options.Add("maximum_sample_files", LogicalType::BIGINT).Add("files_to_sniff", LogicalType::BIGINT);
+	});
 	result.projection_pushdown = single_file_function.projection_pushdown;
 	result.filter_pushdown = single_file_function.filter_pushdown;
 	result.filter_prune = single_file_function.filter_prune;

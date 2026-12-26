@@ -6418,15 +6418,10 @@ public:
 
 	/// Sets how many files are sampled by default to determine the schema of a scan. Defaults to 1. The single-file
 	/// function is bound for each of the sampled files and, when it has a combine schema callback
-	/// (`TableFunction::SetCombineSchemaCallback`), their schemas are combined with it. The maximum `idx_t` samples
-	/// all files. Unstable API.
+	/// (`TableFunction::SetCombineSchemaCallback`), their schemas are combined with it. A call's
+	/// `maximum_sample_files` option overrides it. The maximum `idx_t` samples all files. Unstable API.
 	/// @throws InvalidInputException When the count is 0.
 	auto SetMaximumSampleFiles(idx_t count) & -> MultiFileFunction &;
-
-	/// Sets the name of the named parameter of the single-file function that sets how many files are sampled in a
-	/// call, e.g. "maximum_sample_files" (-1 samples all files). The parameter is still forwarded to the single-file
-	/// function. Unstable API.
-	auto SetSampleFilesParameter(const std::string &name) & -> MultiFileFunction &;
 
 private:
 	explicit MultiFileFunction(void *impl);

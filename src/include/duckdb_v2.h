@@ -18822,47 +18822,21 @@ duckdb_v2_multi_file_function_set_file_extension(duckdb_v2_multi_file_function_h
  *
  * Optional: without it only the first file is sampled. The single-file function is bound for each of the sampled files
  * and, when it has a combine schema callback (see `duckdb_v2_table_function_set_combine_schema_callback()`), the
- * schemas of the files are combined with it. The maximum `idx_t` samples all files; the count must be at least 1. A
- * named parameter of the single-file function can override it per call, see
- * `duckdb_v2_multi_file_function_set_sample_files_parameter()`.
+ * schemas of the files are combined with it. The multi-file function declares the `maximum_sample_files` and
+ * `files_to_sniff` parameters itself: a call that passes `maximum_sample_files` samples that many files instead of this
+ * default. The count must be at least 1; the maximum `idx_t` samples all files.
  *
  * history:
  * - unstable: v2.0.0
  *
  * @param function The function to set the number of sampled files of.
- * @param count The number of files to sample.
+ * @param count The number of files to sample by default.
  * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
  * `duckdb_v2_error_info_destroy()`.
  * @return DUCKDB_V2_ERROR
  */
 DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_multi_file_function_set_maximum_sample_files(
     duckdb_v2_multi_file_function_handle function, idx_t count, duckdb_v2_error_info_handle *err);
-#endif
-
-#if DUCKDB_V2_API_ALLOW_UNSTABLE
-/*!
- * Sets the name of the named parameter of the single-file function that sets how many files are sampled to determine
- * the schema of a scan.
- *
- * Optional. A call that passes the parameter samples that many files instead of the default (see
- * `duckdb_v2_multi_file_function_set_maximum_sample_files()`); a value that is not usable as a count is left to the
- * single-file function to report when it binds. The parameter is still forwarded to the single-file function as given.
- * The name is borrowed and copied.
- *
- * history:
- * - unstable: v2.0.0
- *
- * @param function The function to set the sample files parameter of.
- * @param name The name of the named parameter. Borrowed and copied.
- * @param name_length The length of `name` in bytes. `name` need not be null-terminated and may be NULL only when this
- * is 0.
- * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
- * `duckdb_v2_error_info_destroy()`.
- * @return DUCKDB_V2_ERROR
- */
-DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_multi_file_function_set_sample_files_parameter(
-    duckdb_v2_multi_file_function_handle function, const char *name, idx_t name_length,
-    duckdb_v2_error_info_handle *err);
 #endif
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
