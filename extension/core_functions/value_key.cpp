@@ -223,7 +223,8 @@ bool IsWideDecimal(const LogicalType &type) {
 	return type.GetDecimalInternalTypeId() == LogicalTypeId::BIGNUM;
 }
 
-void AppendPayload(cxx::Factory &factory, const Value &value, const LogicalType &type, std::string &out) {
+void AppendPayload(cxx::Factory &factory, const Value &value, const LogicalType &type, const char *function,
+                   std::string &out) {
 	switch (type.GetTypeId()) {
 	case LogicalTypeId::BOOLEAN:
 		return AppendFixed<bool>(value, out);
@@ -303,7 +304,7 @@ void AppendPayload(cxx::Factory &factory, const Value &value, const LogicalType 
 			return;
 		}
 		AppendBytes(held.GetLogicalType().ToText(), out);
-		AppendExactValue(factory, held, out);
+		AppendExactValue(factory, held, function, out);
 		return;
 	}
 	case LogicalTypeId::LIST:
@@ -312,9 +313,16 @@ void AppendPayload(cxx::Factory &factory, const Value &value, const LogicalType 
 	case LogicalTypeId::STRUCT:
 	case LogicalTypeId::UNION: {
 		const auto child_count = value.GetChildCount();
+		if (type.GetTypeId() == LogicalTypeId::UNION && child_count == 2 &&
+		    value.GetChild(1).GetLogicalType().GetTypeId() == LogicalTypeId::VARIANT) {
+			// a member is built by a cast to the UNION, which reads a VARIANT as the value it holds
+			throw cxx::NotImplementedException(std::string(function) +
+			                                   " does not support a UNION value whose member is a VARIANT, such as " +
+			                                   type.ToText() + ", together with a VARIANT yet");
+		}
 		AppendLength(child_count, out);
 		for (idx_t i = 0; i < child_count; i++) {
-			AppendExactValue(factory, value.GetChild(i), out);
+			AppendExactValue(factory, value.GetChild(i), function, out);
 		}
 		return;
 	}
@@ -324,7 +332,7 @@ void AppendPayload(cxx::Factory &factory, const Value &value, const LogicalType 
 		for (idx_t i = 0; i < child_count; i++) {
 			const auto child = value.GetChild(i);
 			AppendBytes(child.GetLogicalType().ToText(), out);
-			AppendExactValue(factory, child, out);
+			AppendExactValue(factory, child, function, out);
 		}
 		return;
 	}
@@ -485,13 +493,13 @@ Value ReadPayload(cxx::Factory &factory, const LogicalType &type, std::string_vi
 
 } // namespace
 
-void AppendExactValue(cxx::Factory &factory, const Value &value, std::string &out) {
+void AppendExactValue(cxx::Factory &factory, const Value &value, const char *function, std::string &out) {
 	if (value.IsNull()) {
 		out.push_back(EXACT_NULL);
 		return;
 	}
 	out.push_back(EXACT_VALUE);
-	AppendPayload(factory, value, value.GetLogicalType(), out);
+	AppendPayload(factory, value, value.GetLogicalType(), function, out);
 }
 
 Value ReadExactValue(cxx::Factory &factory, const LogicalType &type, std::string_view &bytes) {
@@ -524,17 +532,13 @@ void CheckExactValueType(const LogicalType &type, const char *function) {
 	case LogicalTypeId::UNION:
 		for (idx_t i = 0; i < type.GetUnionMemberCount(); i++) {
 			const auto member = type.GetUnionMemberType(i);
-			bool repeated = member.GetTypeId() == LogicalTypeId::VARIANT;
-			for (idx_t j = 0; j < i && !repeated; j++) {
-				repeated = type.GetUnionMemberType(j) == member;
-			}
-			if (repeated) {
-				// a member is built by a cast to the UNION, which cannot pick one of repeated member types, and which
-				// reads a VARIANT as the value it holds
-				throw cxx::NotImplementedException(std::string(function) +
-				                                   " does not support a UNION with repeated or VARIANT member types, "
-				                                   "such as " +
-				                                   type.ToText() + ", together with a VARIANT yet");
+			for (idx_t j = 0; j < i; j++) {
+				if (type.GetUnionMemberType(j) == member) {
+					// a member is built by a cast to the UNION, which cannot pick one of repeated member types
+					throw cxx::NotImplementedException(
+					    std::string(function) + " does not support a UNION with repeated member types, such as " +
+					    type.ToText() + ", together with a VARIANT yet");
+				}
 			}
 			CheckExactValueType(member, function);
 		}

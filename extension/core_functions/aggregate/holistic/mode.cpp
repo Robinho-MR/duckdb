@@ -77,6 +77,7 @@ void ModeBind(AggregateFunction::BindInput &input) {
 	auto format = CountFormatOf(type, IntervalEquality::TOP_LEVEL);
 	if (format.kind == CountKind::VALUE) {
 		CheckExactValueType(type, "mode");
+		format.function = "mode";
 	}
 	input.SetBindData<CountBindData>(std::move(type), format);
 }

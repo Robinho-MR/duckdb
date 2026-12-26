@@ -419,7 +419,7 @@ private:
 			state.values = AllocateArray<KeyBytes>(arena, order.size());
 			for (idx_t i = 0; i < order.size(); i++) {
 				encoded.clear();
-				AppendExactValue(factory, keys->TakeValue(entry.offset + order[i]), encoded);
+				AppendExactValue(factory, keys->TakeValue(entry.offset + order[i]), "histogram_exact", encoded);
 				state.values[i] = CopyBytes(arena, encoded);
 			}
 		}

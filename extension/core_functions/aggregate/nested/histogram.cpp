@@ -49,6 +49,7 @@ void HistogramBind(AggregateFunction::BindInput &input) {
 	auto format = CountFormatOf(type, IntervalEquality::STORED);
 	if (format.kind == CountKind::VALUE) {
 		CheckExactValueType(type, "histogram");
+		format.function = "histogram";
 	}
 	input.SetBindData<HistogramBindData>(std::move(type), format);
 }

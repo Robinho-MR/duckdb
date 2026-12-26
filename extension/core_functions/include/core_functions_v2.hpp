@@ -67,14 +67,15 @@ bool ContainsVariant(const cxx::LogicalType &type);
 void AppendValueKey(const cxx::Value &value, std::string &out);
 
 //! Appends `value` to `out` in a form `ReadExactValue` builds it back from exactly, e.g. a -0.0 or a NaN in a VARIANT.
-//! The type of the value is not stored: it is given to `ReadExactValue`.
-void AppendExactValue(cxx::Factory &factory, const cxx::Value &value, std::string &out);
+//! The type of the value is not stored: it is given to `ReadExactValue`. Throws NotImplementedException naming
+//! `function` for a UNION value whose member is a VARIANT, as no API builds a given member of a UNION.
+void AppendExactValue(cxx::Factory &factory, const cxx::Value &value, const char *function, std::string &out);
 
 //! Reads a value of `type` that `AppendExactValue` appended, from the front of `bytes`, and drops it from `bytes`
 cxx::Value ReadExactValue(cxx::Factory &factory, const cxx::LogicalType &type, std::string_view &bytes);
 
 //! Throws NotImplementedException naming `function` for the types `AppendExactValue` cannot keep exactly: a UNION
-//! with repeated or VARIANT member types, as no API builds a given member of a UNION
+//! with repeated member types, as no API builds a given member of a UNION
 void CheckExactValueType(const cxx::LogicalType &type, const char *function);
 
 //! list_transform, list_filter and list_reduce, with their aliases

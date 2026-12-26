@@ -86,6 +86,8 @@ struct CountFormat {
 	bool normalize_intervals = false;
 	//! For VALUE: whether the first value of each key is kept for the result
 	bool keep_values = true;
+	//! For VALUE: the function named by the errors of a value that cannot be kept
+	const char *function = "";
 };
 
 inline CountFormat CountFormatOf(const LogicalType &type, IntervalEquality intervals) {
@@ -387,7 +389,7 @@ public:
 		} else if constexpr (KIND == CountKind::VALUE) {
 			if (format.keep_values) {
 				encoded.clear();
-				AppendExactValue(*factory, *value, encoded);
+				AppendExactValue(*factory, *value, format.function, encoded);
 				entry.kept = bytes.Keep(encoded);
 			}
 			value.reset();
