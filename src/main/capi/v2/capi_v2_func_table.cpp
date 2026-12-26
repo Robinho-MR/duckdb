@@ -672,6 +672,28 @@ static auto CV2TableGetVirtualColumns(ClientContext &, optional_ptr<FunctionData
 	return result;
 }
 
+//! Registered for functions that declared virtual columns of their own, which the bind data leads back to: without
+//! bind data none of them is known
+static auto CV2TableGetCustomVirtualColumns(ClientContext &, optional_ptr<FunctionData> bind_data)
+    -> virtual_column_map_t {
+	virtual_column_map_t result;
+	if (!bind_data) {
+		return result;
+	}
+	const auto &info = *bind_data->Cast<CV2TableFunctionData>().info;
+	if (info.file_row_number) {
+		result.insert(make_pair(MultiFileReader::COLUMN_IDENTIFIER_FILE_ROW_NUMBER,
+		                        TableColumn("file_row_number", LogicalType::BIGINT)));
+	}
+	if (info.scan.empty_column) {
+		result.insert(make_pair(COLUMN_IDENTIFIER_EMPTY, TableColumn("", LogicalType::BOOLEAN)));
+	}
+	for (auto &column : info.scan.custom_virtual_columns) {
+		result.insert(make_pair(CV2_VIRTUAL_COLUMN_START + column.id, TableColumn(column.name, column.type)));
+	}
+	return result;
+}
+
 static auto CV2TableScanGetTableEntry(optional_ptr<const FunctionData> bind_data) -> optional_ptr<TableCatalogEntry>;
 
 class CV2TableFunction {
@@ -739,9 +761,17 @@ private:
 		}
 		// Virtual columns are told apart from the declared columns by their place among the columns the scan was asked
 		// for
-		if ((info.file_row_number || info.scan.empty_column) && !info.scan.projection_pushdown) {
+		const auto has_virtual_columns =
+		    info.file_row_number || info.scan.empty_column || !info.scan.custom_virtual_columns.empty();
+		if (has_virtual_columns && !info.scan.projection_pushdown) {
 			throw InvalidInputException(
 			    "A table function that produces a virtual column requires projection pushdown.");
+		}
+		for (auto &column : info.scan.custom_virtual_columns) {
+			if (info.file_row_number && column.name == Identifier("file_row_number")) {
+				throw InvalidInputException("A table function cannot declare a virtual column named file_row_number "
+				                            "next to the file_row_number virtual column.");
+			}
 		}
 	}
 
@@ -798,7 +828,9 @@ private:
 			// The engine applies the filters to what the function produces, so they only need to reach the scan
 			function.filter_pushdown = true;
 		}
-		if (info.file_row_number && info.scan.empty_column) {
+		if (!info.scan.custom_virtual_columns.empty()) {
+			function.get_virtual_columns = CV2TableGetCustomVirtualColumns;
+		} else if (info.file_row_number && info.scan.empty_column) {
 			function.get_virtual_columns = CV2TableGetVirtualColumns<true, true>;
 		} else if (info.file_row_number) {
 			function.get_virtual_columns = CV2TableGetVirtualColumns<true, false>;
@@ -840,7 +872,8 @@ private:
 		reject(info.partitioning_cb, "a partitioning callback");
 		reject(info.source.claim_batch_cb, "a claim batch callback");
 		reject(info.scan.projection_pushdown, "projection pushdown");
-		reject(info.file_row_number || info.scan.empty_column, "virtual columns");
+		reject(info.file_row_number || info.scan.empty_column || !info.scan.custom_virtual_columns.empty(),
+		       "virtual columns");
 		if (!info.op->execute_cb) {
 			throw InvalidInputException("Execute callback must be set for the operator of the function.");
 		}
@@ -1102,6 +1135,43 @@ DUCKDB_V2_ERROR duckdb_v2_table_function_add_virtual_column(duckdb_v2_table_func
 		default:
 			throw duckdb::InvalidInputException("Invalid value in duckdb_v2_table_function_add_virtual_column");
 		}
+	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_table_function_add_custom_virtual_column(duckdb_v2_table_function_handle function, idx_t id,
+                                                                   const char *name, idx_t name_length,
+                                                                   duckdb_v2_logical_type_handle type,
+                                                                   duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(function);
+	DUCKDB_CHECK_STR_ARG(name, name_length);
+	DUCKDB_CHECK_ARG(type);
+	return WithErrorHandler(err, [&]() {
+		if (id < DUCKDB_V2_TABLE_VIRTUAL_COLUMN_CUSTOM_START || id >= CV2_CUSTOM_VIRTUAL_COLUMN_END) {
+			throw duckdb::InvalidInputException(
+			    "duckdb_v2_table_function_add_custom_virtual_column: the id %llu is not at least %llu and less than "
+			    "2^32",
+			    id, idx_t(DUCKDB_V2_TABLE_VIRTUAL_COLUMN_CUSTOM_START));
+		}
+		if (name_length == 0) {
+			throw duckdb::InvalidInputException(
+			    "duckdb_v2_table_function_add_custom_virtual_column: the name cannot be empty");
+		}
+		auto column_type_ref = Convert(type);
+		const auto &column_type = *column_type_ref;
+		if (!column_type.IsComplete()) {
+			throw duckdb::InvalidInputException("duckdb_v2_table_function_add_custom_virtual_column: the type must be "
+			                                    "a fully defined concrete type");
+		}
+		duckdb::Identifier column_name(ConvertIdentifierName(name, name_length));
+		auto &info = Convert(function)->info;
+		for (auto &column : info.scan.custom_virtual_columns) {
+			if (column.id == id || column.name == column_name) {
+				throw duckdb::InvalidInputException("duckdb_v2_table_function_add_custom_virtual_column: the function "
+				                                    "already declared a virtual column with id %llu or name \"%s\"",
+				                                    id, column_name.GetIdentifierName());
+			}
+		}
+		info.scan.custom_virtual_columns.push_back({id, std::move(column_name), column_type});
 	});
 }
 
