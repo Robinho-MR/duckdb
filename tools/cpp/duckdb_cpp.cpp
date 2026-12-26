@@ -2642,6 +2642,17 @@ auto Arena::Allocate(idx_t byte_len) -> uint8_t * {
 	return ptr;
 }
 
+auto Arena::AllocateAligned(void *impl, idx_t byte_len, idx_t alignment) -> void * {
+	if (alignment == 0 || (alignment & (alignment - 1)) != 0) {
+		throw InvalidInputException("the alignment of an arena allocation must be a power of two");
+	}
+	uint8_t *ptr = nullptr;
+	CheckedAPICall(duckdb_v2_arena_allocate, static_cast<duckdb_v2_arena_handle>(impl), byte_len + alignment - 1, &ptr);
+	const auto address = reinterpret_cast<uintptr_t>(ptr);
+	const auto aligned = (address + alignment - 1) & ~static_cast<uintptr_t>(alignment - 1);
+	return reinterpret_cast<void *>(aligned);
+}
+
 auto Arena::ThrowStringTooLong(idx_t size) -> void {
 	throw Exception(DUCKDB_V2_ERROR_INPUT_OUT_OF_RANGE, "Out of Range Error: string length " + std::to_string(size) +
 	                                                        " exceeds the maximum a duckdb_v2_bytes can hold");
