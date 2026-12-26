@@ -882,7 +882,7 @@ static void BindInsertOverwrite(Binder &binder, ClientContext &context, InsertQu
 	if (node.column_order == InsertColumnOrder::INSERT_BY_NAME) {
 		// the subquery below renames duplicate source names, which INSERT BY NAME refuses
 		auto names_binder = Binder::CreateBinder(context, &binder);
-		auto source = unique_ptr_cast<SQLStatement, SelectStatement>(node.select_statement->Copy());
+		auto source = node.select_statement->Copy();
 		auto source_names = names_binder->Bind(*source).names;
 		identifier_set_t seen;
 		for (auto &name : source_names) {
