@@ -11328,6 +11328,13 @@ struct VirtualCatalogAccess {
 	                       duckdb_v2_vcatalog_entry_handle table, duckdb_v2_context_handle context,
 	                       duckdb_v2_error_info_handle *err) {
 		WithExceptionGuard(err, [&]() {
+			DUCKDB_V2_VCATALOG_TABLE_MODIFICATION kind = DUCKDB_V2_VCATALOG_TABLE_MODIFICATION_INSERT;
+			CheckedAPICall(duckdb_v2_vcatalog_table_modify_plan_get_kind, info, &kind);
+			if (kind != DUCKDB_V2_VCATALOG_TABLE_MODIFICATION_INSERT) {
+				RowChangesPlanInput input(info, transaction, context);
+				GetTable(table).PlanRowChanges(input);
+				return;
+			}
 			ModifyPlanInput input(info, transaction, context);
 			if (table) {
 				GetTable(table).PlanModification(input);
@@ -12548,6 +12555,9 @@ auto VirtualTableEntry::ModifyBeginInput::SetColumnType(idx_t position, const Lo
 auto VirtualTableEntry::PlanModification(ModifyPlanInput &) -> void {
 }
 
+auto VirtualTableEntry::PlanRowChanges(RowChangesPlanInput &) -> void {
+}
+
 auto VirtualTableEntry::ModifyBeginInput::WritesFiles() const -> bool {
 	bool writes_files = false;
 	CheckedAPICall(duckdb_v2_vcatalog_table_modify_begin_writes_files,
@@ -12700,6 +12710,36 @@ auto VirtualTableEntry::ModifyBeginInput::GetOverwriteEntries() const -> std::ve
 }
 
 auto ModifyPlanInput::GetTableName() const -> std::string_view {
+	return BorrowString(duckdb_v2_vcatalog_table_modify_plan_get_table_name,
+	                    static_cast<duckdb_v2_vcatalog_table_modify_plan_info_handle>(info));
+}
+
+RowChangesPlanInput::RowChangesPlanInput(void *info, void *transaction, void *context)
+    : VirtualCatalogInput(transaction, context), info(info) {
+}
+
+auto RowChangesPlanInput::GetKind() const -> VirtualTableEntry::Modification {
+	DUCKDB_V2_VCATALOG_TABLE_MODIFICATION kind = DUCKDB_V2_VCATALOG_TABLE_MODIFICATION_INSERT;
+	CheckedAPICall(duckdb_v2_vcatalog_table_modify_plan_get_kind,
+	               static_cast<duckdb_v2_vcatalog_table_modify_plan_info_handle>(info), &kind);
+	return static_cast<VirtualTableEntry::Modification>(kind);
+}
+
+auto RowChangesPlanInput::GetStatementType() const -> StatementType {
+	DUCKDB_V2_STATEMENT_TYPE type = DUCKDB_V2_STATEMENT_TYPE_INVALID;
+	CheckedAPICall(duckdb_v2_vcatalog_table_modify_plan_get_statement_type,
+	               static_cast<duckdb_v2_vcatalog_table_modify_plan_info_handle>(info), &type);
+	return static_cast<StatementType>(type);
+}
+
+auto RowChangesPlanInput::IsReturning() const -> bool {
+	bool returning = false;
+	CheckedAPICall(duckdb_v2_vcatalog_table_modify_plan_is_returning,
+	               static_cast<duckdb_v2_vcatalog_table_modify_plan_info_handle>(info), &returning);
+	return returning;
+}
+
+auto RowChangesPlanInput::GetTableName() const -> std::string_view {
 	return BorrowString(duckdb_v2_vcatalog_table_modify_plan_get_table_name,
 	                    static_cast<duckdb_v2_vcatalog_table_modify_plan_info_handle>(info));
 }

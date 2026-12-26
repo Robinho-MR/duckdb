@@ -31381,8 +31381,9 @@ typedef struct _duckdb_v2_vcatalog_insert_cast_info {
 } * duckdb_v2_vcatalog_insert_cast_info_handle;
 
 /*!
- * A borrowed opaque handle to an insert being planned, received by the table modify plan callback and valid only for
- * the duration of that call. It declares whether and how the rows are written to files.
+ * A borrowed opaque handle to a modification being planned, received by the table modify plan callback and valid only
+ * for the duration of that call. For an insert it declares whether and how the rows are written to files; an `UPDATE`
+ * or a `DELETE` only reports what it is, see `duckdb_v2_vcatalog_table_modify_plan_get_kind()`.
  */
 typedef struct _duckdb_v2_vcatalog_table_modify_plan_info {
 	void *internal_ptr;
@@ -31553,15 +31554,18 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_set_table_insert_cast_callback(
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 /*!
- * Sets the optional table modify plan callback of the vcatalog, invoked when DuckDB plans an `INSERT` into a table of a
- * database of its type, a `CREATE TABLE ... AS`, or an insert action of a `MERGE INTO`: once per statement, before it
- * runs, and not again when a prepared statement runs again.
+ * Sets the optional table modify plan callback of the vcatalog, invoked when DuckDB plans an `INSERT`, `UPDATE` or
+ * `DELETE` of a table of a database of its type, a `CREATE TABLE ... AS`, or an action of a `MERGE INTO`: once per
+ * statement and action, before it runs, and not again when a prepared statement runs again. Plain `EXPLAIN` plans the
+ * statement too, so an error the callback reports fails it as well.
  *
- * The callback may declare that the rows are written to files, with
+ * For an insert, the callback may declare that the rows are written to files, with
  * `duckdb_v2_vcatalog_table_modify_plan_write_files()`, `duckdb_v2_vcatalog_table_modify_plan_set_write_option()`,
  * `duckdb_v2_vcatalog_table_modify_plan_add_write_column()` and `duckdb_v2_vcatalog_table_modify_plan_set_order_by()`.
  * A callback that does not call `duckdb_v2_vcatalog_table_modify_plan_write_files()`, or no callback, leaves the insert
- * as it is: the sink callback receives the rows.
+ * as it is: the sink callback receives the rows. For an `UPDATE` or a `DELETE`, whose kind
+ * `duckdb_v2_vcatalog_table_modify_plan_get_kind()` reports, those functions and the functions that describe an `INSERT
+ * ... OVERWRITE` fail; the callback can only refuse the statement.
  *
  * history:
  * - unstable: v2.1.0
@@ -32498,9 +32502,9 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_modify_plan_get_create_inf
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 /*!
- * Retrieves the name of the table the rows are inserted into: the table a `CREATE TABLE ... AS` creates, which does not
- * exist yet, or the table of an `INSERT` or an action of a `MERGE INTO`. The name is borrowed and valid only for the
- * duration of the callback.
+ * Retrieves the name of the table the modification changes: the table a `CREATE TABLE ... AS` creates, which does not
+ * exist yet, or the table of an `INSERT`, `UPDATE`, `DELETE` or an action of a `MERGE INTO`. The name is borrowed and
+ * valid only for the duration of the callback.
  *
  * history:
  * - unstable: v2.1.0
@@ -32515,6 +32519,65 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_modify_plan_get_create_inf
 DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_modify_plan_get_table_name(
     duckdb_v2_vcatalog_table_modify_plan_info_handle info, const char **name, idx_t *name_length,
     duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves what the planned modification does: `VCATALOG_TABLE_MODIFICATION_INSERT` for an `INSERT`, a `CREATE TABLE
+ * ... AS` or an insert action of a `MERGE INTO`, `VCATALOG_TABLE_MODIFICATION_UPDATE` and
+ * `VCATALOG_TABLE_MODIFICATION_DELETE` for an `UPDATE` and a `DELETE` or such an action, as
+ * `duckdb_v2_vcatalog_table_modify_begin_get_kind()` reports it once the modification begins.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The info handle.
+ * @param kind Receives the kind of the modification.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_modify_plan_get_kind(
+    duckdb_v2_vcatalog_table_modify_plan_info_handle info, DUCKDB_V2_VCATALOG_TABLE_MODIFICATION *kind,
+    duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves the statement the planned modification belongs to, as
+ * `duckdb_v2_vcatalog_table_modify_begin_get_statement_type()` reports it: `STATEMENT_TYPE_MERGE_INTO` for every action
+ * of a `MERGE INTO`.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The info handle.
+ * @param statement_type Receives the type of the statement.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_modify_plan_get_statement_type(
+    duckdb_v2_vcatalog_table_modify_plan_info_handle info, DUCKDB_V2_STATEMENT_TYPE *statement_type,
+    duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves whether the statement returns the rows it changes (`RETURNING`), as
+ * `duckdb_v2_vcatalog_table_modify_begin_is_returning()` reports it. A `CREATE TABLE ... AS` never returns rows.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The info handle.
+ * @param returning Receives whether the statement returns the rows it changes.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_modify_plan_is_returning(
+    duckdb_v2_vcatalog_table_modify_plan_info_handle info, bool *returning, duckdb_v2_error_info_handle *err);
 #endif
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
