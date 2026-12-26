@@ -9833,6 +9833,12 @@ auto VirtualCatalog::AttachInput::SetDefaultSchema(std::string_view name) -> voi
 	               static_cast<duckdb_v2_vcatalog_attach_info_handle>(info), name.data(), name.size());
 }
 
+auto VirtualCatalog::AttachInput::SetDefaultTable(std::string_view schema, std::string_view name) -> void {
+	CheckedAPICall(duckdb_v2_vcatalog_attach_set_default_table,
+	               static_cast<duckdb_v2_vcatalog_attach_info_handle>(info), schema.data(), schema.size(), name.data(),
+	               name.size());
+}
+
 void *VirtualCatalog::AttachInput::GetUserDataInternal() const {
 	if (!user_data) {
 		throw InvalidInputException("no user data was set; call VirtualCatalog::SetUserData before Register");

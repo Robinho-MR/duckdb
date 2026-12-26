@@ -74,6 +74,8 @@ struct VCatRecorder {
 	std::string default_schema;
 	//! Whether an empty name was refused as the default schema
 	bool empty_default_schema_rejected = false;
+	//! Whether the attach info refused an empty default table name
+	bool empty_default_table_rejected = false;
 	//! Whether every build consumed its builder
 	bool builders_consumed = true;
 	//! States of schemas and tables destroyed with the entry
@@ -272,6 +274,24 @@ void Attach(duckdb_v2_vcatalog_attach_info_handle info, duckdb_v2_vcatalog_datab
 			rc = duckdb_v2_vcatalog_attach_set_default_schema(info, text, text_length, err);
 		}
 		duckdb_v2_value_destroy(&default_schema);
+		if (rc != DUCKDB_V2_ERROR_NONE) {
+			return;
+		}
+	}
+	option_name = "SINGLE_TABLE";
+	duckdb_v2_value_handle single_table = nullptr;
+	if (duckdb_v2_vcatalog_attach_get_option(info, option_name.data(), option_name.size(), &single_table, &present,
+	                                         err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	recorder.empty_default_table_rejected =
+	    duckdb_v2_vcatalog_attach_set_default_table(info, "main", 4, nullptr, 0, nullptr) != DUCKDB_V2_ERROR_NONE;
+	if (present) {
+		auto rc = duckdb_v2_value_get_varchar(single_table, &text, &text_length, err);
+		if (rc == DUCKDB_V2_ERROR_NONE) {
+			rc = duckdb_v2_vcatalog_attach_set_default_table(info, nullptr, 0, text, text_length, err);
+		}
+		duckdb_v2_value_destroy(&single_table);
 		if (rc != DUCKDB_V2_ERROR_NONE) {
 			return;
 		}
@@ -2380,6 +2400,32 @@ TEST_CASE("V2 vcatalog: the attach callback sets the default schema", "[capi_v2]
 	REQUIRE(CountRows(conn, "SELECT * FROM pragma_table_info('d.only_here')") == 1);
 	REQUIRE(CountRows(conn, "SELECT * FROM pragma_table_info('d.main.t1')") == 2);
 	REQUIRE(Contains(ErrorText(conn, "SELECT * FROM pragma_table_info('d.t1')"), "does not exist"));
+}
+
+TEST_CASE("V2 vcatalog: the attach callback sets the default table", "[capi_v2][vcatalog]") {
+	VCatalogFixture vfx;
+	auto &recorder = vfx.recorder;
+	auto conn = vfx.fx.conn;
+	REQUIRE(duckdb_v2_vcatalog_attach_set_default_table(nullptr, nullptr, 0, "t", 1, nullptr) != DUCKDB_V2_ERROR_NONE);
+
+	// Without one, the database name alone is not a table
+	REQUIRE(RunSql(conn, "ATTACH 'p' AS v (TYPE vtest)") == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(recorder.empty_default_table_rejected);
+	REQUIRE(RunSql(conn, "SELECT * FROM v") != DUCKDB_V2_ERROR_NONE);
+
+	// With one, the database name reads it
+	REQUIRE(RunSql(conn, "ATTACH 'p' AS d (TYPE vtest, single_table 't1')") == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(CountRows(conn, "SELECT * FROM d") == CountRows(conn, "SELECT * FROM d.main.t1"));
+	REQUIRE(CountRows(conn, "DESCRIBE d") == 2);
+
+	// A default table that does not exist behaves as a missing table
+	REQUIRE(RunSql(conn, "ATTACH 'p' AS m (TYPE vtest, single_table 'nope')") == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(Contains(ErrorText(conn, "SELECT * FROM m"), "Table with name m does not exist"));
+
+	// The DEFAULT_TABLE option of ATTACH takes precedence
+	REQUIRE(RunSql(conn, "ATTACH 'p' AS o (TYPE vtest, single_table 't1', DEFAULT_TABLE 'elsewhere')") ==
+	        DUCKDB_V2_ERROR_NONE);
+	REQUIRE(Contains(ErrorText(conn, "SELECT * FROM o"), "Table with name o does not exist"));
 }
 
 TEST_CASE("V2 vcatalog: a create callback reports what it created, or an error", "[capi_v2][vcatalog]") {
