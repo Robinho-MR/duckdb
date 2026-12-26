@@ -817,8 +817,9 @@ CatalogPushdownResult RemoteBindAnalyzer::RewriteStatement(AlterStatement &state
 		// renaming a database renames the attachment, which only exists locally
 		return CatalogPushdownResult::Unknown();
 	default:
-		// ALTER_SCALAR_FUNCTION / ALTER_TABLE_FUNCTION are only built by CreateInfo::GetAlterInfo when a
-		// CREATE resolves an OnCreateConflict, so they never reach the analyzer as a parsed statement
+		// ALTER_SCALAR_FUNCTION / ALTER_TABLE_FUNCTION / ALTER_AGGREGATE_FUNCTION are only built by
+		// CreateInfo::GetAlterInfo when a CREATE resolves an OnCreateConflict, so they never reach the analyzer as a
+		// parsed statement
 		return CatalogPushdownResult::Unknown();
 	}
 	// COMMENT ON COLUMN targets either a table or a view, the exact type is only resolved at bind time
