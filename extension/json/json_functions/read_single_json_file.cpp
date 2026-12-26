@@ -251,49 +251,10 @@ static void ReadSingleJSONFileFunction(ClientContext &context, TableFunctionInpu
 	}
 }
 
-//! Combine the schemas of several JSON files by merging the structures that were detected for them - this gives the
-//! same schema as running the auto-detection over all of the files at once
-static unique_ptr<FunctionData> ReadSingleJSONFileCombineSchema(ClientContext &context,
-                                                                TableFunctionCombineSchemaInput &input,
-                                                                vector<LogicalType> &return_types,
-                                                                vector<Identifier> &names) {
-	if (input.bind_data.empty()) {
-		return nullptr;
-	}
-	auto &first_file = input.bind_data[0].get().Cast<ReadSingleJSONFileData>();
-	JSONStructureNode merged(first_file.options.case_insensitive_keys);
-	for (auto &bind_data : input.bind_data) {
-		auto &json_data = bind_data.get().Cast<ReadSingleJSONFileData>();
-		if (!json_data.structure) {
-			// the schema of this file was not auto-detected - fall back to combining the types
-			return nullptr;
-		}
-		JSONStructure::MergeNodes(merged, *json_data.structure);
-	}
-	// the result describes how every file of the scan is read - it is the bind the auto-detection would have
-	// produced if it had run over all of the sampled files at once
-	auto result = make_uniq<ReadSingleJSONFileData>();
-	result->options = first_file.options;
-	if (first_file.record_type_auto_detected) {
-		// the record type is re-detected on the combined structure
-		result->options.record_type = JSONRecordType::AUTO_DETECT;
-	}
-	// the date/timestamp formats that were settled on while detecting the structure are carried over
-	result->date_format_map = make_uniq<DateFormatMap>(*first_file.date_format_map);
-	// the merged structure describes the schema of the scan by itself
-	return_types.clear();
-	names.clear();
-	JSONScan::StructureToColumns(context, result->options, merged, result->feature_columns, return_types, names);
-
-	// the JSON reader looks columns up by their exact key, so the keys are kept before the column names that are
-	// duplicates for us (e.g. "id" and "Id") are renamed
-	result->key_names = IdentifiersToStrings(names);
-	JSONScan::DeduplicateColumnNames(names);
-	result->options.name_list = names;
-	result->options.sql_type_list = return_types;
-	result->options.auto_detect = false;
-	JSONScan::FinalizeBind(*result, names);
-	return std::move(result);
+static bool ReadSingleJSONFileHasSchema(const FunctionData &bind_data) {
+	// a file without any values has no say in the schema of the scan
+	auto &json_data = bind_data.Cast<ReadSingleJSONFileData>();
+	return !json_data.structure || !json_data.structure->descriptions.empty();
 }
 
 static double ReadSingleJSONFileProgress(ClientContext &context, const FunctionData *bind_data,
@@ -351,7 +312,8 @@ TableFunction JSONFunctions::GetJSONTableFunction(Identifier name, shared_ptr<JS
 	// the schema is determined by combining the schemas of up to 32 files - the keys of the files are unified, so a
 	// file does not need to have every column of the combined schema
 	settings.maximum_sample_files = 32;
-	settings.combine_schema = ReadSingleJSONFileCombineSchema;
+	settings.variant_on_conflict = true;
+	settings.has_file_schema = ReadSingleJSONFileHasSchema;
 	settings.claim_batch = ReadSingleJSONFileClaimBatch;
 	settings.finish_batch = ReadSingleJSONFileFinishBatch;
 	settings.reports_bytes_scanned = true;

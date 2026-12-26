@@ -100,20 +100,6 @@ struct TableFunctionFileInitInput {
 	}
 };
 
-//! Input for combining the schemas of several files that were bound individually into one schema
-struct TableFunctionCombineSchemaInput {
-	TableFunctionCombineSchemaInput(const vector<reference<const FunctionData>> &bind_data_p, bool union_by_name_p)
-	    : bind_data(bind_data_p), union_by_name(union_by_name_p) {
-	}
-
-	//! The bind data of each of the files whose schemas are being combined - in file order
-	const vector<reference<const FunctionData>> &bind_data;
-	//! Whether the schemas are combined because of union_by_name - the files are then expected to have different
-	//! columns, which are unified by name. Otherwise the files are expected to have the same columns, and the
-	//! schemas are combined to determine the schema of the scan more accurately
-	bool union_by_name;
-};
-
 //! Claims the next batch for the given local state - returns false when there is nothing left to scan.
 //! A function that implements this is scanned one batch at a time, rather than being run until it returns an empty
 //! chunk. This lets the scan tell the batches apart, so that batches scanned in parallel can be put back in order
@@ -141,14 +127,9 @@ typedef optional_idx (*table_function_get_scan_affinity_t)(TableFunctionInput &i
 //! Called on the read-ahead pool once the scan of this function has been initialized, before any batch is claimed.
 //! Lets the function pre-open the resources its scan needs, so that claiming a batch does no I/O
 typedef void (*table_function_prepare_read_ahead_t)(ClientContext &context, TableFunctionInput &input);
-//! Combines the schemas of several individually bound files into one. The names and types are pre-filled with the
-//! schemas of the files combined by name - the function can replace or adjust them. Returns the bind data describing
-//! the combined schema, which is then handed to the bind of every file that is read - or nullptr when the files must
-//! be bound individually and reconciled with the combined schema
-typedef unique_ptr<FunctionData> (*table_function_combine_schema_t)(ClientContext &context,
-                                                                    TableFunctionCombineSchemaInput &input,
-                                                                    vector<LogicalType> &return_types,
-                                                                    vector<Identifier> &names);
+//! Whether the file a function bound determines a schema - a file that does not (e.g. an empty file) is skipped when
+//! the schemas of the files are combined, and reads NULL for the columns of the scan
+typedef bool (*table_function_has_file_schema_t)(const FunctionData &bind_data);
 //! The columns of the file a function reads, with their nested structure and identifiers. The files of a scan are
 //! mapped onto one another with these, so reporting only names and types is not enough
 typedef vector<MultiFileColumnDefinition> (*table_function_get_file_columns_t)(ClientContext &context,
@@ -198,6 +179,11 @@ struct TableFunctionMultiFileSettings {
 	//! Whether the schemas of the sampled files are combined into a union of their columns - files are then allowed
 	//! to be missing columns of the combined schema
 	bool sampled_schema_is_union = true;
+	//! A boolean parameter of the wrapped function that, when set, combines the schemas of the sampled files into a
+	//! union of their columns even if sampled_schema_is_union is not set - files missing a column then read NULL for it
+	string expand_columns_parameter;
+	//! Whether types of the same column that have no common type are combined into a VARIANT, instead of a VARCHAR
+	bool variant_on_conflict = false;
 
 	//! How the wrapped function takes part in the scan - all optional, see the typedefs above
 	table_function_claim_batch_t claim_batch = nullptr;
@@ -208,8 +194,8 @@ struct TableFunctionMultiFileSettings {
 	table_function_schedule_io_t schedule_io = nullptr;
 	table_function_get_scan_affinity_t get_scan_affinity = nullptr;
 	table_function_prepare_read_ahead_t prepare_read_ahead = nullptr;
-	table_function_combine_schema_t combine_schema = nullptr;
 	table_function_get_file_columns_t get_file_columns = nullptr;
+	table_function_has_file_schema_t has_file_schema = nullptr;
 	//! Whether one local state may be used to scan several files in turn - the scan then keeps the state it created
 	//! rather than making a new one per file, so that what the function learns while reading a file (like the order
 	//! its filters are best applied in) carries over to the next
@@ -433,7 +419,7 @@ public:
 	                        const MultiFileGlobalState &global_state, FileExpandResult expand_result) override;
 	void BindReader(ClientContext &context, vector<LogicalType> &return_types, vector<Identifier> &names,
 	                MultiFileBindData &bind_data) override;
-	void CombineSchemas(ClientContext &context, const vector<shared_ptr<BaseUnionData>> &union_data, bool union_by_name,
+	void CombineSchemas(ClientContext &context, const vector<shared_ptr<BaseUnionData>> &union_data, bool expand_columns,
 	                    vector<LogicalType> &return_types, vector<Identifier> &names) override;
 	void ReadFilesForStatistics(ClientContext &context, MultiFileBindData &bind_data) override;
 	void FinalizeBindData(MultiFileBindData &multi_file_data) override;
@@ -466,20 +452,14 @@ private:
 	//! The name and type of the wrapped function's option of that name or alias - a keyword-only parameter or an
 	//! option its "**kwargs" declares - or empty if it declares none
 	optional<pair<Identifier, LogicalType>> GetDeclaredOption(const Identifier &key) const;
-	//! Release the per-file bind data that is only needed while combining schemas
-	static void ReleaseBindData(const vector<shared_ptr<BaseUnionData>> &union_data);
 
 public:
 	//! The single-file table function that is wrapped
 	TableFunction function;
 	//! How the wrapped function is exposed as a multi-file function
 	TableFunctionMultiFileSettings settings;
-	//! The schema obtained by combining the schemas of the files, and the bind data describing it (if any).
-	//! "schema_combined" distinguishes "no combining happened" from "combining produced an empty schema"
+	//! Whether the schemas of the files were combined - as opposed to the schema coming from a single file
 	bool schema_combined = false;
-	vector<Identifier> combined_names;
-	vector<LogicalType> combined_types;
-	shared_ptr<FunctionData> combined_bind_data;
 };
 
 } // namespace duckdb

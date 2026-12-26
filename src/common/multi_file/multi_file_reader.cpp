@@ -1358,9 +1358,45 @@ void MultiFileOptions::AddBatchInfo(BindInfo &bind_info) const {
 	bind_info.InsertOption("file_row_number", Value::BOOLEAN(file_row_number));
 }
 
+//! Combine two types of the same column - nested types are combined element-wise, and types without a common type
+//! are combined into a VARIANT
+static LogicalType CombineTypesOrVariant(const LogicalType &left, const LogicalType &right) {
+	if (left == right || right.id() == LogicalTypeId::SQLNULL) {
+		return left;
+	}
+	if (left.id() == LogicalTypeId::SQLNULL) {
+		return right;
+	}
+	if (left.id() == LogicalTypeId::LIST && right.id() == LogicalTypeId::LIST) {
+		return LogicalType::LIST(CombineTypesOrVariant(ListType::GetChildType(left), ListType::GetChildType(right)));
+	}
+	if (left.id() == LogicalTypeId::STRUCT && right.id() == LogicalTypeId::STRUCT) {
+		child_list_t<LogicalType> children = StructType::GetChildTypes(left);
+		for (auto &right_child : StructType::GetChildTypes(right)) {
+			bool found = false;
+			for (auto &child : children) {
+				if (child.first == right_child.first) {
+					child.second = CombineTypesOrVariant(child.second, right_child.second);
+					found = true;
+					break;
+				}
+			}
+			if (!found) {
+				children.push_back(right_child);
+			}
+		}
+		return LogicalType::STRUCT(std::move(children));
+	}
+	LogicalType result;
+	if (!LogicalType::DefaultTryGetMaxLogicalTypeUnchecked(left, right, result)) {
+		return LogicalType::VARIANT();
+	}
+	return result;
+}
+
 void UnionByName::CombineUnionTypes(const vector<string> &col_names, const vector<LogicalType> &sql_types,
                                     vector<LogicalType> &union_col_types, vector<Identifier> &union_col_names,
-                                    identifier_map_t<idx_t> &union_names_map) {
+                                    identifier_map_t<idx_t> &union_names_map, bool variant_on_conflict) {
 	D_ASSERT(col_names.size() == sql_types.size());
 
 	for (idx_t col = 0; col < col_names.size(); ++col) {
@@ -1370,7 +1406,12 @@ void UnionByName::CombineUnionTypes(const vector<string> &col_names, const vecto
 		if (union_find != union_names_map.end()) {
 			// given same name , union_col's type must compatible with col's type
 			auto &current_type = union_col_types[union_find->second];
-			auto compatible_type = LogicalType::DefaultForceMaxLogicalType(current_type, sql_types[col]);
+			LogicalType compatible_type;
+			if (variant_on_conflict) {
+				compatible_type = CombineTypesOrVariant(current_type, sql_types[col]);
+			} else {
+				compatible_type = LogicalType::DefaultForceMaxLogicalType(current_type, sql_types[col]);
+			}
 			union_col_types[union_find->second] = compatible_type;
 		} else {
 			union_names_map[col_name] = union_col_names.size();

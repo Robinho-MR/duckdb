@@ -77,11 +77,36 @@ optional_idx MultiFileReaderInterface::MaxThreads(ClientContext &context, const 
 }
 
 void MultiFileReaderInterface::CombineSchemas(ClientContext &context,
-                                              const vector<shared_ptr<BaseUnionData>> &union_data, bool union_by_name,
+                                              const vector<shared_ptr<BaseUnionData>> &union_data,
+                                              bool expand_columns, vector<LogicalType> &return_types,
+                                              vector<Identifier> &names) {
+	CombineSchemas(union_data, expand_columns, false, return_types, names);
+}
+
+void MultiFileReaderInterface::CombineSchemas(const vector<shared_ptr<BaseUnionData>> &union_data,
+                                              bool expand_columns, bool variant_on_conflict,
                                               vector<LogicalType> &return_types, vector<Identifier> &names) {
 	identifier_map_t<idx_t> union_names_map;
+	optional_idx first_file_columns;
+	bool any_schema = false;
 	for (auto &data : union_data) {
-		UnionByName::CombineUnionTypes(data->names, data->types, return_types, names, union_names_map);
+		any_schema = any_schema || (data && data->has_schema);
+	}
+	for (auto &data : union_data) {
+		if (!data || (any_schema && !data->has_schema)) {
+			// a file without a schema has no say in the columns, unless no file has one
+			continue;
+		}
+		if (!first_file_columns.IsValid()) {
+			first_file_columns = data->names.size();
+		}
+		UnionByName::CombineUnionTypes(data->names, data->types, return_types, names, union_names_map,
+		                               variant_on_conflict);
+	}
+	if (!expand_columns && first_file_columns.IsValid()) {
+		// the columns of the first file are the columns of the scan - columns that only other files have are dropped
+		return_types.resize(first_file_columns.GetIndex());
+		names.resize(first_file_columns.GetIndex());
 	}
 }
 
