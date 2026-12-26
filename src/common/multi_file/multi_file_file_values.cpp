@@ -12,6 +12,7 @@
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
 #include "duckdb/planner/filter/expression_filter.hpp"
+#include "duckdb/common/multi_file/base_file_reader.hpp"
 #include "duckdb/planner/table_filter.hpp"
 #include "duckdb/storage/statistics/base_statistics.hpp"
 #include "duckdb/storage/statistics/node_statistics.hpp"
@@ -115,6 +116,66 @@ Value MultiFileFileValues::CastColumnValue(ClientContext &context, const OpenFil
 		                            COLUMN_VALUES_OPTION, file.path, value.ToSQLString(), column, type.ToString());
 	}
 	return std::move(*result);
+}
+
+static void ClearFieldIds(vector<MultiFileColumnDefinition> &columns) {
+	for (auto &column : columns) {
+		column.identifier = Value();
+		ClearFieldIds(column.children);
+	}
+}
+
+void MultiFileFileValues::ApplyFieldIds(BaseFileReader &reader) {
+	if (HasOption(reader.file, REPLACE_FIELD_IDS_OPTION)) {
+		auto replace = UnpackVariant(GetOption(reader.file, REPLACE_FIELD_IDS_OPTION));
+		if (replace.type().id() != LogicalTypeId::BOOLEAN) {
+			throw InvalidInputException("The %s of file \"%s\" must be a BOOLEAN, not %s", REPLACE_FIELD_IDS_OPTION,
+			                            reader.file.path, replace.type().ToString());
+		}
+		if (BooleanValue::Get(replace)) {
+			ClearFieldIds(reader.columns);
+		}
+	}
+	if (!HasOption(reader.file, FIELD_IDS_OPTION)) {
+		return;
+	}
+	auto field_ids = RestoreVariantMap(UnpackVariant(GetOption(reader.file, FIELD_IDS_OPTION)), 1);
+	if (field_ids.type().id() != LogicalTypeId::MAP ||
+	    MapType::KeyType(field_ids.type()).id() != LogicalTypeId::VARCHAR ||
+	    !MapType::ValueType(field_ids.type()).IsIntegral()) {
+		throw InvalidInputException("The %s of file \"%s\" must be a MAP of column path to field id (MAP(VARCHAR, "
+		                            "INTEGER)), not %s",
+		                            FIELD_IDS_OPTION, reader.file.path, field_ids.type().ToString());
+	}
+	for (auto &entry : MapValue::GetChildren(field_ids)) {
+		auto &key_value = StructValue::GetChildren(entry);
+		if (key_value[0].IsNull() || key_value[1].IsNull()) {
+			throw InvalidInputException("The %s of file \"%s\" cannot have a NULL column path or field id",
+			                            FIELD_IDS_OPTION, reader.file.path);
+		}
+		auto &key = StringValue::Get(key_value[0]);
+		auto path = MultiFileOptions::ParseColumnPath(key, FIELD_IDS_OPTION);
+		// a path the file does not have names nothing: the file lacks the column
+		auto columns = &reader.columns;
+		optional_ptr<MultiFileColumnDefinition> column;
+		for (auto &component : path) {
+			column = nullptr;
+			for (auto &candidate : *columns) {
+				if (StringUtil::CIEquals(candidate.name.GetIdentifierName(), component)) {
+					column = &candidate;
+					break;
+				}
+			}
+			if (!column) {
+				break;
+			}
+			columns = &column->children;
+		}
+		// the field id the file gives a column wins
+		if (column && column->identifier.IsNull()) {
+			column->identifier = Value::INTEGER(key_value[1].GetValue<int32_t>());
+		}
+	}
 }
 
 optional_idx MultiFileFileValues::GetRowCount(const OpenFileInfo &file) {

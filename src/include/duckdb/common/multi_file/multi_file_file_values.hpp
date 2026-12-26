@@ -16,6 +16,7 @@
 #include "duckdb/common/types/value.hpp"
 
 namespace duckdb {
+class BaseFileReader;
 class BaseStatistics;
 class ClientContext;
 class Expression;
@@ -35,12 +36,23 @@ struct PartitionStatistics;
 //!                     column declared by the "virtual_columns" option. A NULL value is a NULL column
 //!  row_count          the number of rows the scan reads from the file - after its filter_query, if it has one
 //!  column_statistics  statistics of the columns of the file, in the shape of the "column_statistics" option
+//!  field_ids          a MAP of column path to INTEGER field id: the columns of the file that have no field id get
+//!                     these, e.g. for a file written without field ids that a scan mapping its columns by field id
+//!                     reads (a name mapping). A field id the file gives a column wins; a column with neither has no
+//!                     field id, so a scan by field id does not find it. A path is a quoted column path of the file's
+//!                     own column names, as the keys of "column_statistics": "s"."x" for field x of struct s,
+//!                     "l"."element" for the elements of list l (by the name the file gives them), "m"."key" /
+//!                     "m"."value" for a map. A path the file does not have is ignored
+//!  replace_field_ids  a BOOLEAN: when true, the field ids the file gives its columns are dropped first, so that
+//!                     only "field_ids" gives the columns field ids
 //! The scan reads the values instead of the columns of the file, and skips the files they prove a filter false for
 class MultiFileFileValues {
 public:
 	static constexpr const char *COLUMN_VALUES_OPTION = "column_values";
 	static constexpr const char *ROW_COUNT_OPTION = "row_count";
 	static constexpr const char *COLUMN_STATISTICS_OPTION = "column_statistics";
+	static constexpr const char *FIELD_IDS_OPTION = "field_ids";
+	static constexpr const char *REPLACE_FIELD_IDS_OPTION = "replace_field_ids";
 
 public:
 	//! Whether the open options of the file have a (non-NULL) option of the given name
@@ -72,6 +84,8 @@ public:
 	DUCKDB_API static optional_ptr<const MultiFileColumnDefinition>
 	GetColumn(const MultiFileOptions &options, const vector<MultiFileColumnDefinition> &columns, column_t column_id);
 
+	//! Give the columns of the file of a reader the field ids of its field_ids and replace_field_ids options
+	DUCKDB_API static void ApplyFieldIds(BaseFileReader &reader);
 	//! Add the column values of the file of a reader to its constant map - for the columns the scan reads, and NULL
 	//! for the declared virtual columns the file gives no value for
 	DUCKDB_API static void AddConstants(ClientContext &context, MultiFileReaderData &reader_data,
