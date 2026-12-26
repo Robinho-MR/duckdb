@@ -310,10 +310,10 @@ private:
 			column = columns.order_key.get();
 		} else {
 			return BindResult(BinderException("a frequency expression reads $value, $frequency and $order_key, not $%s",
-			                                  expr.Identifier()));
+			                                  name.GetIdentifierName()));
 		}
 		if (aggregates) {
-			return BindResult(BinderException("$%s can only be read inside an aggregate", expr.Identifier()));
+			return BindResult(BinderException("$%s can only be read inside an aggregate", name.GetIdentifierName()));
 		}
 		return BindResult(column->Copy());
 	}
