@@ -66,6 +66,17 @@ bool ContainsVariant(const cxx::LogicalType &type);
 //! fields of a VARIANT object compare in key order, so objects that differ only in their field order are equal.
 void AppendValueKey(const cxx::Value &value, std::string &out);
 
+//! Appends `value` to `out` in a form `ReadExactValue` builds it back from exactly, e.g. a -0.0 or a NaN in a VARIANT.
+//! The type of the value is not stored: it is given to `ReadExactValue`.
+void AppendExactValue(cxx::Factory &factory, const cxx::Value &value, std::string &out);
+
+//! Reads a value of `type` that `AppendExactValue` appended, from the front of `bytes`, and drops it from `bytes`
+cxx::Value ReadExactValue(cxx::Factory &factory, const cxx::LogicalType &type, std::string_view &bytes);
+
+//! Throws NotImplementedException naming `function` for the types `AppendExactValue` cannot keep exactly: a UNION
+//! with repeated member types, as no API builds a member of one of them
+void CheckExactValueType(const cxx::LogicalType &type, const char *function);
+
 //! list_transform, list_filter and list_reduce, with their aliases
 void RegisterListLambdaFunctions(cxx::Extension &extension, cxx::Factory &factory);
 //! list_aggregate, with its aliases

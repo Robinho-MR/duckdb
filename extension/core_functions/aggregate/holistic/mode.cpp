@@ -12,7 +12,7 @@
 
 // mode and entropy, written against the stable C++ API. Both depend only on how often each value occurs: a GROUP BY or
 // an ungrouped aggregate computes them from the count of each value (`SetFrequencyExpression`), and the callbacks below
-// count the values themselves for windows, list_aggregate and exported states.
+// count the values themselves for windows, list_aggregate and exported states, in the state arena.
 
 namespace duckdb {
 namespace core_functions_v2 {
@@ -64,11 +64,6 @@ void CountCombine(AggregateFunction::CombineInput &input) {
 	DispatchCount(format.kind, [&](auto kind) { CombineCountStates<decltype(kind)::value>(input); });
 }
 
-void CountDestroy(AggregateFunction::DestroyInput &input) {
-	const auto &format = input.GetBindData<CountBindData>().format;
-	DispatchCount(format.kind, [&](auto kind) { DestroyCountStates<decltype(kind)::value>(input); });
-}
-
 //===--------------------------------------------------------------------===//
 // Mode
 //===--------------------------------------------------------------------===//
@@ -80,13 +75,16 @@ void ModeBind(AggregateFunction::BindInput &input) {
 		input.SetFrequencyExpression(MODE_EXPRESSION, ORDERED_MODE_EXPRESSION);
 	}
 	auto format = CountFormatOf(type, IntervalEquality::TOP_LEVEL);
+	if (format.kind == CountKind::VALUE) {
+		CheckExactValueType(type, "mode");
+	}
 	input.SetBindData<CountBindData>(std::move(type), format);
 }
 
 //! The most frequent value, the one seen first among equally frequent ones
 template <CountKind KIND>
-const CountMapEntry<KIND> *FindMode(const CountMap<KIND> &counts) {
-	const CountMapEntry<KIND> *best = nullptr;
+const typename CountMap<KIND>::value_type *FindMode(const CountMap<KIND> &counts) {
+	const typename CountMap<KIND>::value_type *best = nullptr;
 	for (auto &entry : counts) {
 		if (!best || entry.second.count > best->second.count ||
 		    (entry.second.count == best->second.count && entry.second.first_row < best->second.first_row)) {
@@ -101,7 +99,8 @@ void ModeFinalizeTyped(AggregateFunction::FinalizeInput &input, const CountBindD
 	auto states = input.GetStates();
 	auto result = input.GetResult();
 	const auto offset = input.GetResultOffset();
-	CountWriter writer(data.format, data.type, result);
+	auto factory = input.GetFactory();
+	CountWriter writer(data.format, data.type, result, factory);
 	for (idx_t i = 0; i < input.GetStateCount(); i++) {
 		const auto &state = *static_cast<const CountState *>(states[i]);
 		auto counts = GetCounts<KIND>(state);
@@ -179,7 +178,11 @@ public:
 	void Compute(AggregateFunction::WindowInput &input, const CountBindData &data) {
 		auto &partition = input.GetPartition();
 		auto result = input.GetResult();
-		CountWriter writer(data.format, data.type, result);
+		factory = &input.GetContext().GetFactory();
+		if (reader) {
+			reader->SetFactory(factory);
+		}
+		CountWriter writer(data.format, data.type, result, *factory);
 		// recompute when few counted values are left, or the frames do not overlap the previous ones
 		constexpr idx_t TAU_INVERSE = 4;
 		for (idx_t row = 0; row < input.RowCount(); row++) {
@@ -238,7 +241,7 @@ private:
 			reader.reset();
 			chunk.reset();
 			chunk.emplace(partition.GetInput(0, row, chunk_start, chunk_count));
-			reader.emplace(format, *chunk);
+			reader.emplace(format, *chunk, factory);
 		}
 		return *reader;
 	}
@@ -253,18 +256,13 @@ private:
 
 	//! Adds an included row, which `Included` positioned the reader on
 	void Add(idx_t row) {
-		auto &key = KeyOf(row);
-		auto entry = counts.find(key);
-		if (entry == counts.end()) {
-			entry = counts.emplace(key, CountEntry<KIND> {}).first;
-			reader->Keep(row - chunk_start, entry->second);
-		}
+		auto entry = &FindOrAddCount<KIND>(counts, *reader, row - chunk_start, bytes);
 		const auto new_count = ++entry->second.count;
 		nonzero += new_count == 1;
 		if (new_count > count) {
 			valid = true;
 			count = new_count;
-			mode = &*entry;
+			mode = entry;
 		} else if (new_count == count) {
 			// the value now ties the mode: the tie is broken by frame position
 			valid = false;
@@ -291,7 +289,7 @@ private:
 
 	//! Finds the mode among the counts, breaking ties by the first tied value in the frames
 	void ScanFrames(WindowPartition &partition, const FrameSpan &frames) {
-		const CountMapEntry<KIND> *highest = nullptr;
+		const Entry *highest = nullptr;
 		idx_t ties = 0;
 		for (auto &entry : counts) {
 			if (!highest || entry.second.count > highest->second.count) {
@@ -324,8 +322,13 @@ private:
 		}
 	}
 
+	using Entry = typename HeapCountMap<KIND>::value_type;
+
 	const CountFormat &format;
-	CountMap<KIND> counts;
+	HeapCountMap<KIND> counts;
+	HeapBytes bytes;
+	//! The factory of the current call, which encodes the values the counts keep
+	Factory *factory = nullptr;
 	std::vector<FrameBounds> previous;
 	//! How many values have a count above 0
 	idx_t nonzero = 0;
@@ -333,7 +336,7 @@ private:
 	uint64_t count = 0;
 	//! Whether `mode` is the mode of the current frames
 	bool valid = false;
-	const CountMapEntry<KIND> *mode = nullptr;
+	const Entry *mode = nullptr;
 	std::optional<Vector> chunk;
 	std::optional<CountReader<KIND>> reader;
 	idx_t chunk_start = 0;
@@ -382,6 +385,8 @@ void EntropyBind(AggregateFunction::BindInput &input) {
 	}
 	// equal intervals count as one value, as in comparisons, also nested
 	auto format = CountFormatOf(type, IntervalEquality::NESTED);
+	// the result depends on the counts only
+	format.keep_values = false;
 	input.SetBindData<CountBindData>(std::move(type), format);
 }
 
@@ -418,8 +423,7 @@ AggregateFunction CreateCountFunction(Factory &factory, const char *name, const 
 	function.SetSizeCallback(CountSize)
 	    .SetInitCallback(InitCountStates)
 	    .SetUpdateCallback(CountUpdate)
-	    .SetCombineCallback(CountCombine)
-	    .SetDestroyCallback(CountDestroy);
+	    .SetCombineCallback(CountCombine);
 	return function;
 }
 

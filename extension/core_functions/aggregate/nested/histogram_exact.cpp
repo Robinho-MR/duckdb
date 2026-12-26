@@ -46,10 +46,8 @@ using cxx::VectorView;
 constexpr idx_t ARG = 0;
 constexpr idx_t BINS = 1;
 
-using BinValues = std::shared_ptr<const std::vector<Value>>;
-
-//! The state of a group: its sorted, distinct bins and a count per bin plus the "other values" count. Everything but
-//! the VARIANT values is arena memory; the bins never change once set, so states share their values.
+//! The state of a group: its sorted, distinct bins and a count per bin plus the "other values" count, all in the state
+//! arena.
 struct HistogramState {
 	bool is_set;
 	idx_t bin_count;
@@ -63,8 +61,8 @@ struct HistogramState {
 	KeyBytes *byte_keys;
 	//! bin_count + 1 counts: the last one counts the values that match no bin
 	uint64_t *counts;
-	//! For a type holding a VARIANT: the bin values, in key order
-	BinValues *values;
+	//! For a type holding a VARIANT: the bin values in key order, as `AppendExactValue` encodes them
+	KeyBytes *values;
 };
 
 //! The name of a type without an alias, for the types with an "other values" bucket
@@ -293,6 +291,9 @@ void HistogramBind(AggregateFunction::BindInput &input) {
 		throw cxx::NotImplementedException("histogram with bins does not support the type " + type.ToText() +
 		                                   ": values holding a VARIANT cannot be ordered against the bins");
 	}
+	if (format.kind == KeyKind::VALUE_KEY) {
+		CheckExactValueType(type, "histogram_exact");
+	}
 	HistogramBindData data(type.Copy(), format, RANGE);
 	auto &factory = input.GetContext().GetFactory();
 	data.other_value = OtherBucketValue(factory, type);
@@ -330,7 +331,9 @@ void HistogramInit(AggregateFunction::InitInput &input) {
 //! The bins argument of one update, read once a state needs its bins
 class BinsReader {
 public:
-	BinsReader(const KeyFormat &format, Vector bins_p) : bins(std::move(bins_p)) {
+	//! `factory` encodes the bin values of a type holding a VARIANT
+	BinsReader(const KeyFormat &format, Vector bins_p, Factory &factory_p)
+	    : bins(std::move(bins_p)), factory(factory_p) {
 		MakeReadable(bins, true);
 		view = bins.GetView();
 		elements.emplace(bins.GetChild(0));
@@ -413,15 +416,18 @@ private:
 			state.byte_keys[i] = CopyBytes(arena, bytes[order[i]]);
 		}
 		if (format.kind == KeyKind::VALUE_KEY) {
-			auto values = std::make_shared<std::vector<Value>>();
-			for (auto index : order) {
-				values->push_back(keys->TakeValue(entry.offset + index));
+			state.values = AllocateArray<KeyBytes>(arena, order.size());
+			for (idx_t i = 0; i < order.size(); i++) {
+				encoded.clear();
+				AppendExactValue(factory, keys->TakeValue(entry.offset + order[i]), encoded);
+				state.values[i] = CopyBytes(arena, encoded);
 			}
-			state.values = new BinValues(std::move(values));
 		}
 	}
 
 	Vector bins;
+	Factory &factory;
+	std::string encoded;
 	VectorView view {};
 	std::optional<Vector> elements;
 	std::optional<KeyReader> keys;
@@ -492,6 +498,7 @@ void UpdateRows(AggregateFunction::UpdateInput &input, const KeyFormat &format, 
 	auto states = input.GetStates();
 	std::optional<BinsReader> bins;
 	std::optional<Arena> arena;
+	std::optional<Factory> factory;
 	for (idx_t row = 0; row < row_count; row++) {
 		if (VALUE_KEYS ? !keys.IsValid(row) : !keys.ViewIsValid(row)) {
 			continue;
@@ -499,7 +506,8 @@ void UpdateRows(AggregateFunction::UpdateInput &input, const KeyFormat &format, 
 		auto &state = *static_cast<HistogramState *>(states[row]);
 		if (!state.is_set) {
 			if (!bins) {
-				bins.emplace(format, input.GetArg(BINS));
+				factory.emplace(input.GetFactory());
+				bins.emplace(format, input.GetArg(BINS), *factory);
 				arena.emplace(input.GetArena());
 			}
 			bins->Initialize(format, state, row, *arena);
@@ -613,7 +621,10 @@ void HistogramCombine(AggregateFunction::CombineInput &input) {
 				}
 			}
 			if (source.values) {
-				target.values = new BinValues(*source.values);
+				target.values = AllocateArray<KeyBytes>(*arena, source.bin_count);
+				for (idx_t bin = 0; bin < source.bin_count; bin++) {
+					target.values[bin] = CopyBytes(*arena, source.values[bin].View());
+				}
 			}
 			target.counts = AllocateArray<uint64_t>(*arena, source.bin_count + 1);
 			std::copy(source.counts, source.counts + source.bin_count + 1, target.counts);
@@ -682,6 +693,7 @@ void HistogramFinalize(AggregateFunction::FinalizeInput &input) {
 	cxx::varchar_t *string_data = format.kind == KeyKind::STRING ? keys.GetDataMutable<cxx::varchar_t>() : nullptr;
 	std::optional<Arena> heap;
 	std::optional<SortKeyDecoder> decoder;
+	std::optional<Factory> factory;
 
 	idx_t current = old_size;
 	for (idx_t i = 0; i < state_count; i++) {
@@ -719,9 +731,14 @@ void HistogramFinalize(AggregateFunction::FinalizeInput &input) {
 				}
 				decoder->Decode(state.byte_keys[bin].View(), keys, current);
 				break;
-			case KeyKind::VALUE_KEY:
-				keys.SetValue(current, (**state.values)[bin]);
+			case KeyKind::VALUE_KEY: {
+				if (!factory) {
+					factory.emplace(input.GetFactory());
+				}
+				auto encoded = state.values[bin].View();
+				keys.SetValue(current, ReadExactValue(*factory, data.type, encoded));
 				break;
+			}
 			}
 			count_data[current] = state.counts[bin];
 			current++;
@@ -732,15 +749,6 @@ void HistogramFinalize(AggregateFunction::FinalizeInput &input) {
 			current++;
 		}
 		entry.length = current - entry.offset;
-	}
-}
-
-void HistogramDestroy(AggregateFunction::DestroyInput &input) {
-	auto states = input.GetStates();
-	for (idx_t i = 0; i < input.GetStateCount(); i++) {
-		auto &state = *static_cast<HistogramState *>(states[i]);
-		delete state.values;
-		state.values = nullptr;
 	}
 }
 
@@ -773,8 +781,7 @@ void RegisterBinnedHistogram(cxx::Extension &extension, Factory &factory, const 
 	    .SetInitCallback(HistogramInit)
 	    .SetUpdateCallback(HistogramUpdate)
 	    .SetCombineCallback(HistogramCombine)
-	    .SetFinalizeCallback(HistogramFinalize)
-	    .SetDestroyCallback(HistogramDestroy);
+	    .SetFinalizeCallback(HistogramFinalize);
 	extension.Register(function);
 }
 

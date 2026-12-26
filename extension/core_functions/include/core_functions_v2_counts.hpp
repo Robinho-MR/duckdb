@@ -14,6 +14,10 @@
 
 #include <functional>
 #include <memory>
+#include <new>
+#include <string>
+#include <string_view>
+#include <type_traits>
 #include <unordered_map>
 
 namespace duckdb {
@@ -80,6 +84,8 @@ struct CountFormat {
 	CountKind kind;
 	//! For VALUE: whether nested INTERVAL values are keyed normalized
 	bool normalize_intervals = false;
+	//! For VALUE: whether the first value of each key is kept for the result
+	bool keep_values = true;
 };
 
 inline CountFormat CountFormatOf(const LogicalType &type, IntervalEquality intervals) {
@@ -235,26 +241,75 @@ struct CountTraits<CountKind::BYTES> {
 template <>
 struct CountTraits<CountKind::VALUE> {
 	using Key = std::string;
-	//! The first value of the key, shared by the states a combine merges
-	using Kept = std::shared_ptr<const Value>;
+	//! The first value of the key, as `AppendExactValue` encodes it
+	using Kept = std::string;
 	using Hash = std::hash<std::string>;
 };
 
+//! Whether a kind is keyed by bytes
 template <CountKind KIND>
+constexpr bool HAS_BYTES_KEY = KIND == CountKind::BYTES || KIND == CountKind::VALUE;
+
+//! Where a count keeps its entries: in the arena of the aggregate states, which frees them with the states and needs
+//! no destroy callback, or on the heap, for a window's local state that recounts its frames
+enum class CountStorage { ARENA, HEAP };
+
+template <class KEPT>
 struct CountEntry {
 	//! How many rows have the value
 	uint64_t count = 0;
 	//! The position among the rows of the state of the first row with the value
 	idx_t first_row = (std::numeric_limits<idx_t>::max)();
-	typename CountTraits<KIND>::Kept kept {};
+	KEPT kept {};
 };
 
-template <CountKind KIND>
-using CountMap =
-    std::unordered_map<typename CountTraits<KIND>::Key, CountEntry<KIND>, typename CountTraits<KIND>::Hash>;
+template <CountKind KIND, CountStorage STORAGE>
+struct CountTypes {
+	//! Bytes as a count keeps them: in the arena, or owned
+	using Bytes = std::conditional_t<STORAGE == CountStorage::ARENA, std::string_view, std::string>;
+	using Key = std::conditional_t<HAS_BYTES_KEY<KIND>, Bytes, typename CountTraits<KIND>::Key>;
+	using Kept = std::conditional_t<KIND == CountKind::VALUE, Bytes, typename CountTraits<KIND>::Kept>;
+	using Hash = std::conditional_t<HAS_BYTES_KEY<KIND>, std::hash<Bytes>, typename CountTraits<KIND>::Hash>;
+	using Entry = CountEntry<Kept>;
+	using Pair = std::pair<const Key, Entry>;
+	using Allocator =
+	    std::conditional_t<STORAGE == CountStorage::ARENA, cxx::ArenaStlAllocator<Pair>, std::allocator<Pair>>;
+	using Map = std::unordered_map<Key, Entry, Hash, std::equal_to<Key>, Allocator>;
+};
 
+//! The counts of an aggregate state, in the state arena
 template <CountKind KIND>
-using CountMapEntry = typename CountMap<KIND>::value_type;
+using CountMap = typename CountTypes<KIND, CountStorage::ARENA>::Map;
+
+//! The counts of a window's local state, on the heap
+template <CountKind KIND>
+using HeapCountMap = typename CountTypes<KIND, CountStorage::HEAP>::Map;
+
+//! Copies the bytes a count keeps into the state arena
+class ArenaBytes {
+public:
+	explicit ArenaBytes(Arena &arena_p) : arena(arena_p) {
+	}
+
+	std::string_view Keep(std::string_view bytes) {
+		if (bytes.empty()) {
+			return std::string_view();
+		}
+		auto data = reinterpret_cast<char *>(arena.Allocate(bytes.size()));
+		std::memcpy(data, bytes.data(), bytes.size());
+		return std::string_view(data, bytes.size());
+	}
+
+private:
+	Arena &arena;
+};
+
+//! Copies the bytes a count keeps onto the heap
+struct HeapBytes {
+	std::string Keep(std::string_view bytes) {
+		return std::string(bytes);
+	}
+};
 
 template <CountKind KIND>
 using Count = std::integral_constant<CountKind, KIND>;
@@ -282,7 +337,14 @@ class CountReader {
 public:
 	using Key = typename CountTraits<KIND>::Key;
 
-	CountReader(const CountFormat &format_p, const Vector &vector) : format(format_p), keys(format_p.key, vector) {
+	//! `factory` encodes the values a VALUE count keeps, and may be null when it keeps none
+	CountReader(const CountFormat &format_p, const Vector &vector, cxx::Factory *factory_p)
+	    : format(format_p), keys(format_p.key, vector), factory(factory_p) {
+	}
+
+	//! The factory to encode kept values with, from the current call
+	void SetFactory(cxx::Factory *factory_p) {
+		factory = factory_p;
 	}
 
 	bool IsValid(idx_t row) {
@@ -315,14 +377,19 @@ public:
 		return key;
 	}
 
-	//! What a new entry keeps of the row `GetKey` last read
-	void Keep(idx_t row, CountEntry<KIND> &entry) {
+	//! What a new entry keeps of the row `GetKey` last read, with its bytes copied by `bytes`
+	template <class ENTRY, class BYTES>
+	void Keep(idx_t row, ENTRY &entry, BYTES &bytes) {
 		if constexpr (KIND == CountKind::FIXED) {
 			entry.kept = keys.FixedBits(row);
 		} else if constexpr (KIND == CountKind::INTERVAL) {
 			entry.kept = Interval(row);
 		} else if constexpr (KIND == CountKind::VALUE) {
-			entry.kept = std::make_shared<const Value>(std::move(*value));
+			if (format.keep_values) {
+				encoded.clear();
+				AppendExactValue(*factory, *value, encoded);
+				entry.kept = bytes.Keep(encoded);
+			}
 			value.reset();
 		}
 	}
@@ -336,23 +403,40 @@ private:
 
 	const CountFormat &format;
 	KeyReader keys;
+	cxx::Factory *factory;
 	Key key {};
 	std::optional<Value> value;
+	std::string encoded;
 };
 
-//! Adds one row to a count
-template <CountKind KIND>
-CountMapEntry<KIND> &AddToCount(CountMap<KIND> &counts, CountReader<KIND> &reader, idx_t row, idx_t position) {
+//! The key a count keeps for `key`, with its bytes copied by `bytes`
+template <CountKind KIND, class MAP, class KEY, class BYTES>
+typename MAP::key_type KeepKey(const KEY &key, BYTES &bytes) {
+	if constexpr (HAS_BYTES_KEY<KIND>) {
+		return bytes.Keep(std::string_view(key));
+	} else {
+		return key;
+	}
+}
+
+//! The entry of the row `reader` reads, added if it is new
+template <CountKind KIND, class MAP, class BYTES>
+typename MAP::value_type &FindOrAddCount(MAP &counts, CountReader<KIND> &reader, idx_t row, BYTES &bytes) {
 	auto &key = reader.GetKey(row);
 	auto entry = counts.find(key);
 	if (entry == counts.end()) {
-		entry = counts.emplace(key, CountEntry<KIND> {}).first;
-		reader.Keep(row, entry->second);
+		entry = counts.emplace(KeepKey<KIND, MAP>(key, bytes), typename MAP::mapped_type {}).first;
+		reader.Keep(row, entry->second, bytes);
 	}
-	auto &result = entry->second;
+	return *entry;
+}
+
+//! Adds one row to a count
+template <CountKind KIND, class MAP, class BYTES>
+void AddToCount(MAP &counts, CountReader<KIND> &reader, idx_t row, idx_t position, BYTES &bytes) {
+	auto &result = FindOrAddCount<KIND>(counts, reader, row, bytes).second;
 	result.count++;
 	result.first_row = (std::min)(result.first_row, position);
-	return *entry;
 }
 
 //! The state of a group: its counts, created with the first valid row
@@ -362,10 +446,18 @@ struct CountState {
 	uint64_t total;
 };
 
+//! A new empty count in `arena`, which frees it: its destructor never runs
 template <CountKind KIND>
-CountMap<KIND> &GetCounts(CountState &state) {
+CountMap<KIND> *NewCounts(Arena &arena) {
+	using Map = CountMap<KIND>;
+	auto memory = arena.AllocateAligned(sizeof(Map), alignof(Map));
+	return new (memory) Map(typename Map::allocator_type(arena));
+}
+
+template <CountKind KIND>
+CountMap<KIND> &GetCounts(CountState &state, Arena &arena) {
 	if (!state.counts) {
-		state.counts = new CountMap<KIND>();
+		state.counts = NewCounts<KIND>(arena);
 	}
 	return *static_cast<CountMap<KIND> *>(state.counts);
 }
@@ -385,22 +477,32 @@ inline void InitCountStates(cxx::AggregateFunction::InitInput &input) {
 template <CountKind KIND>
 void UpdateCountStates(cxx::AggregateFunction::UpdateInput &input, const CountFormat &format) {
 	auto arg = input.GetArg(0);
-	CountReader<KIND> reader(format, arg);
+	auto factory = input.GetFactory();
+	CountReader<KIND> reader(format, arg, &factory);
 	auto states = input.GetStates();
+	auto arena = input.GetArena();
+	ArenaBytes bytes(arena);
 	for (idx_t row = 0; row < input.GetRowCount(); row++) {
 		if (!reader.IsValid(row)) {
 			continue;
 		}
 		auto &state = *static_cast<CountState *>(states[row]);
-		AddToCount<KIND>(GetCounts<KIND>(state), reader, row, state.total);
+		AddToCount<KIND>(GetCounts<KIND>(state, arena), reader, row, state.total, bytes);
 		state.total++;
 	}
 }
 
+//! Combines the counts of the sources into the targets. A target keeps copies of the bytes of a source, which may be
+//! freed after the call. A copied state may share its arena with states other threads combine into, so a target
+//! whose counts are in another arena than the call's is copied into the call's arena before it grows.
 template <CountKind KIND>
 void CombineCountStates(cxx::AggregateFunction::CombineInput &input) {
+	using Map = CountMap<KIND>;
 	auto sources = input.GetSources();
 	auto targets = input.GetTargets();
+	auto arena = input.GetArena();
+	const typename Map::allocator_type allocator(arena);
+	ArenaBytes bytes(arena);
 	for (idx_t i = 0; i < input.GetStateCount(); i++) {
 		const auto &source = *static_cast<const CountState *>(sources[i]);
 		auto source_counts = GetCounts<KIND>(source);
@@ -408,39 +510,39 @@ void CombineCountStates(cxx::AggregateFunction::CombineInput &input) {
 			continue;
 		}
 		auto &target = *static_cast<CountState *>(targets[i]);
-		auto &target_counts = GetCounts<KIND>(target);
+		if (target.counts && static_cast<Map *>(target.counts)->get_allocator() != allocator) {
+			auto memory = arena.AllocateAligned(sizeof(Map), alignof(Map));
+			target.counts = new (memory) Map(*static_cast<const Map *>(target.counts), allocator);
+		}
+		auto &target_counts = GetCounts<KIND>(target, arena);
 		target_counts.reserve(target_counts.size() + source_counts->size());
 		for (auto &entry : *source_counts) {
-			auto inserted = target_counts.emplace(entry.first, entry.second);
-			if (!inserted.second) {
-				auto &existing = inserted.first->second;
-				existing.count += entry.second.count;
-				existing.first_row = (std::min)(existing.first_row, entry.second.first_row);
+			auto existing = target_counts.find(entry.first);
+			if (existing == target_counts.end()) {
+				auto copy = entry.second;
+				if constexpr (KIND == CountKind::VALUE) {
+					copy.kept = bytes.Keep(entry.second.kept);
+				}
+				target_counts.emplace(KeepKey<KIND, Map>(entry.first, bytes), copy);
+				continue;
 			}
+			existing->second.count += entry.second.count;
+			existing->second.first_row = (std::min)(existing->second.first_row, entry.second.first_row);
 		}
 		target.total += source.total;
-	}
-}
-
-template <CountKind KIND>
-void DestroyCountStates(cxx::AggregateFunction::DestroyInput &input) {
-	auto states = input.GetStates();
-	for (idx_t i = 0; i < input.GetStateCount(); i++) {
-		auto &state = *static_cast<CountState *>(states[i]);
-		delete static_cast<CountMap<KIND> *>(state.counts);
-		state.counts = nullptr;
 	}
 }
 
 //! Writes the values of count entries into a vector of the argument's type
 class CountWriter {
 public:
-	CountWriter(const CountFormat &format_p, const LogicalType &type_p, Vector &out_p)
-	    : format(format_p), type(type_p), out(out_p) {
+	//! `factory` builds the values a VALUE count kept
+	CountWriter(const CountFormat &format_p, const LogicalType &type_p, Vector &out_p, cxx::Factory &factory_p)
+	    : format(format_p), type(type_p), out(out_p), factory(factory_p) {
 	}
 
-	template <CountKind KIND>
-	void Write(idx_t row, const CountMapEntry<KIND> &entry) {
+	template <CountKind KIND, class PAIR>
+	void Write(idx_t row, const PAIR &entry) {
 		if constexpr (KIND == CountKind::FIXED) {
 			const auto size = FixedSize(format.key);
 			std::memcpy(Data() + row * size, &entry.second.kept, size);
@@ -462,7 +564,8 @@ public:
 				decoder->Decode(entry.first, out, row);
 			}
 		} else {
-			out.SetValue(row, *entry.second.kept);
+			std::string_view kept(entry.second.kept);
+			out.SetValue(row, ReadExactValue(factory, type, kept));
 		}
 	}
 
@@ -477,6 +580,7 @@ private:
 	const CountFormat &format;
 	const LogicalType &type;
 	Vector &out;
+	cxx::Factory &factory;
 	char *data = nullptr;
 	std::optional<Arena> heap;
 	std::optional<cxx::SortKeyDecoder> decoder;

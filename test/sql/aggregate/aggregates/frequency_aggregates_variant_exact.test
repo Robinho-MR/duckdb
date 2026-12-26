@@ -1,0 +1,166 @@
+# name: test/sql/aggregate/aggregates/frequency_aggregates_variant_exact.test
+# description: mode, histogram and entropy keep the first VARIANT value of each key exactly, in the state arena
+# group: [aggregates]
+
+statement ok
+CREATE TABLE vals AS SELECT * FROM (VALUES
+	(1, ('-0.0'::DOUBLE)::VARIANT),
+	(2, ('nan'::DOUBLE)::VARIANT),
+	(3, [1::VARIANT, 'a'::VARIANT, [('-0.0'::DOUBLE)::VARIANT, NULL::VARIANT]::VARIANT]::VARIANT),
+	(4, {'a': '-0.0'::DOUBLE, 'b': 'x', 'c': [1, 2]}::VARIANT),
+	(5, [1, NULL]::VARIANT),
+	(6, {'a': NULL, 'b': 2}::VARIANT),
+	(7, 'POINT(-0 1.5)'::GEOMETRY::VARIANT),
+	(8, 12.345::DECIMAL(9,3)::VARIANT),
+	(9, INTERVAL '1 month 3 days'::VARIANT),
+	(10, NULL::VARIANT)
+) t(id, v);
+
+# the window state keeps its counts on the heap
+query I
+SELECT count(*) FROM (SELECT v, mode(v) OVER (PARTITION BY id) AS m FROM vals)
+WHERE m::VARCHAR IS DISTINCT FROM v::VARCHAR OR variant_typeof(m) IS DISTINCT FROM variant_typeof(v)
+----
+0
+
+# list_aggregate runs the update and finalize callbacks, with the counts in the state arena
+query I
+SELECT count(*) FROM vals
+WHERE v IS NOT NULL AND (
+	list_aggregate([v, v], 'mode')::VARCHAR IS DISTINCT FROM v::VARCHAR
+	OR variant_typeof(list_aggregate([v, v], 'mode')) IS DISTINCT FROM variant_typeof(v)
+	OR map_keys(list_aggregate([v, v], 'histogram'))[1]::VARCHAR IS DISTINCT FROM v::VARCHAR
+	OR map_values(list_aggregate([v, v], 'histogram'))[1] <> 2
+	OR list_aggregate([v, v], 'entropy') <> 0)
+----
+0
+
+# the sign of -0.0 survives, and the first of the values with one key is kept
+query IIII
+SELECT list_aggregate([v], 'mode')::DOUBLE::VARCHAR,
+	(mode(v) OVER ())::DOUBLE::VARCHAR,
+	map_keys(histogram(v) OVER ())[1]::DOUBLE::VARCHAR,
+	list_aggregate([v, (0.0::DOUBLE)::VARIANT, (0.0::DOUBLE)::VARIANT], 'mode')::DOUBLE::VARCHAR
+FROM vals WHERE id = 1
+----
+-0.0	-0.0	-0.0	-0.0
+
+# states combined across threads copy the kept values into their own arena
+statement ok
+CREATE TABLE many AS SELECT id, v FROM vals, range(5000) r(i);
+
+query I
+SELECT count(*) FROM (SELECT histogram(v) OVER () AS h FROM many LIMIT 1), vals
+WHERE v IS NOT NULL AND NOT list_contains([k::VARCHAR FOR k IN map_keys(h)], v::VARCHAR)
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT id, v, mode(v) OVER (PARTITION BY id ORDER BY v::VARCHAR ROWS BETWEEN UNBOUNDED PRECEDING
+	AND UNBOUNDED FOLLOWING) AS m FROM many)
+WHERE m::VARCHAR IS DISTINCT FROM v::VARCHAR
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT id, v, histogram(v) OVER (ORDER BY id, v::VARCHAR ROWS BETWEEN 2 PRECEDING
+	AND CURRENT ROW) AS h FROM many)
+WHERE v IS NOT NULL AND NOT list_contains([k::VARCHAR FOR k IN map_keys(h)], v::VARCHAR)
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT id, list(v) AS l FROM many GROUP BY id)
+WHERE list_aggregate(l, 'entropy') <> 0
+----
+0
+
+# values next to a VARIANT are kept exactly too
+statement ok
+CREATE TYPE small_enum AS ENUM ('a', 'b');
+
+statement ok
+CREATE TABLE siblings AS SELECT * FROM (VALUES
+	(1, {'d': '-0.0'::DOUBLE, 'e': 'b'::small_enum, 'm': 1.50::DECIMAL(4,2),
+		'u': '00000000-0000-0000-0000-000000000001'::UUID, 'i': INTERVAL 30 DAY,
+		'h': 170141183460469231731687303715884105727::HUGEINT, 'g': 'POINT(1 -0)'::GEOMETRY,
+		't': TIMESTAMP_NS '2020-01-01 00:00:00.123456789', 'b': '\xAA'::BLOB, 'v': ('-0.0'::DOUBLE)::VARIANT}),
+	(2, {'d': 'nan'::DOUBLE, 'e': 'a'::small_enum, 'm': -0.01::DECIMAL(4,2),
+		'u': NULL, 'i': INTERVAL 1 MONTH,
+		'h': -1::HUGEINT, 'g': NULL,
+		't': NULL, 'b': NULL, 'v': [1, 2]::VARIANT})
+) t(id, s);
+
+query I
+SELECT count(*) FROM (SELECT s, mode(s) OVER (PARTITION BY id) AS m FROM siblings)
+WHERE m::VARCHAR IS DISTINCT FROM s::VARCHAR
+----
+0
+
+query I
+SELECT count(*) FROM siblings
+WHERE list_aggregate([s, s], 'mode')::VARCHAR IS DISTINCT FROM s::VARCHAR
+	OR map_keys(list_aggregate([s, s], 'histogram'))[1]::VARCHAR IS DISTINCT FROM s::VARCHAR
+	OR list_aggregate([s, s], 'entropy') <> 0
+----
+0
+
+query I
+SELECT list_aggregate([s], 'mode').d::VARCHAR FROM siblings WHERE id = 1
+----
+-0.0
+
+# a UNION next to a VARIANT, whose member types are distinct
+query I
+SELECT count(*) FROM (SELECT u, list_aggregate([u, u], 'mode') AS m FROM (VALUES
+	(union_value(i := 1)::UNION(i INTEGER, s VARCHAR, v VARIANT)),
+	(union_value(s := 'x')::UNION(i INTEGER, s VARCHAR, v VARIANT)),
+	(union_value(v := ('-0.0'::DOUBLE)::VARIANT)::UNION(i INTEGER, s VARCHAR, v VARIANT))) t(u))
+WHERE m::VARCHAR IS DISTINCT FROM u::VARCHAR OR union_tag(m) IS DISTINCT FROM union_tag(u)
+----
+0
+
+# a UNION with repeated member types next to a VARIANT cannot be built back exactly
+statement error
+SELECT mode(u) FROM (SELECT union_value(a := 1)::UNION(a INTEGER, b INTEGER, v VARIANT) AS u)
+----
+mode does not support a UNION with repeated member types
+
+statement error
+SELECT histogram(u) FROM (SELECT union_value(a := 1)::UNION(a INTEGER, b INTEGER, v VARIANT) AS u)
+----
+histogram does not support a UNION with repeated member types
+
+statement error
+SELECT histogram_exact(u, [u]) FROM (SELECT union_value(a := 1)::UNION(a INTEGER, b INTEGER, v VARIANT) AS u)
+----
+histogram_exact does not support a UNION with repeated member types
+
+# entropy keeps no values, so it supports them
+query I
+SELECT entropy(u) = 0 FROM (SELECT union_value(a := 1)::UNION(a INTEGER, b INTEGER, v VARIANT) AS u)
+----
+true
+
+# histogram_exact keeps its VARIANT bins exactly, in the state arena
+query I
+SELECT count(*) FROM vals
+WHERE v IS NOT NULL AND map_keys(histogram_exact(v, [v]) OVER (PARTITION BY id))[1]::VARCHAR IS DISTINCT FROM v::VARCHAR
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT id, v, histogram_exact(v, [v]) OVER (PARTITION BY id) AS h FROM many)
+WHERE v IS NOT NULL AND (map_keys(h)[1]::VARCHAR IS DISTINCT FROM v::VARCHAR OR map_values(h)[1] <> 5000)
+----
+0
+
+# a type with an alias next to a VARIANT is built back through its cast, which keeps the JSON text as written
+require json
+
+query I
+SELECT count(*) FROM (SELECT s, list_aggregate([s, s], 'mode') AS m, mode(s) OVER (PARTITION BY id) AS w
+	FROM (VALUES (1, {'j': '{"a":   [1, 2.50]}'::JSON, 'v': 1::VARIANT}), (2, {'j': NULL, 'v': 'x'::VARIANT})) t(id, s))
+WHERE m::VARCHAR IS DISTINCT FROM s::VARCHAR OR w::VARCHAR IS DISTINCT FROM s::VARCHAR
+----
+0

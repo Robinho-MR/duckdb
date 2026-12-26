@@ -55,6 +55,8 @@ list_unique (with their aliases) are in `scalar/list/list_distinct.cpp`, and `^@
 | filter-prune bridge PR (number pending) | No new C symbol: a scalar function with a BOOLEAN return type and a stats callback also prunes filters (row groups, the whole scan) from the result statistics the callback derives, when the call cannot fail | `^@` (+ starts_with) |
 | template type PR (number pending, on #651) | `factory_create_template_type` (C++ `Factory::CreateTemplateType`): a template parameter type `T`, bare or nested in LIST, ARRAY, MAP or TUPLE parameters, that the binder deduces from the arguments, promotes to their common type, and substitutes in the parameter and return types, casting the arguments before the bind callback | histogram_exact; list_distinct (+ array_distinct) takes and returns `LIST(T)` without a resolve-types callback |
 | frequency expression PR (number pending) | `aggregate_function_bind_set_frequency_expression` (C++ `BindInput::SetFrequencyExpression`): the call is computed from the count of each value of its argument, by SQL over aggregates of `$value`, `$frequency` and `$order_key`. A GROUP BY or an ungrouped aggregate always lowers it to a count per value and that SQL, as core's mandatory `FrequencyAggregateRewrite` does, also with the optimizer disabled; windows, list_aggregate and exported states run the callbacks | mode, entropy, histogram |
+| aggregate factory PR (number pending, `v2-aggregate-factory`) | `aggregate_function_{update,combine,finalize}_get_factory` (C++ `UpdateInput/CombineInput/FinalizeInput::GetFactory`): the factory of the function's database, to create values and casts in aggregate callbacks | mode, histogram, histogram_exact (values holding a VARIANT kept exactly in the state arena) |
+| C++ API PR (number pending, `v2-cpp-arena-stl-allocator`, on #529) | No new entry: `ArenaStlAllocator` and `Arena::AllocateAligned` keep a standard container in the state arena | mode, entropy, histogram (counts without a destroy callback) |
 | aggregate overload PR (number pending) | No new entry: registering an aggregate under a name that already has one adds its signature as an overload, as scalar and table functions do (a signature that is already registered is refused). Before, the second registration failed with "GetAlterInfo not implemented" | histogram (x and x, bins share the name) |
 | Robinho-MR/duckdb#544 with the vector_copy PR | No new API: elements compared by value (fixed-size types, NaN = NaN, -0.0 = 0.0), by bytes (VARCHAR, BLOB), by `SortKeyEncoder` key, or for types holding a VARIANT by a key built from their values (`value_key.cpp`), gathered with `Vector::CopyFrom` | list_distinct (+ array_distinct), list_unique (+ array_unique) |
 
@@ -104,7 +106,12 @@ Each row lists the blocker that is left; a function can have several.
   are one bin.
 - **mode, entropy and histogram** are computed by two paths: GROUP BY and ungrouped aggregates lower them to a count
   per value and the declared SQL, as core does, while windows, list_aggregate and exported states run the native
-  counts, one heap-allocated hash map per state (core: an arena map). mode breaks ties by the first value seen, and
+  counts, one hash map per state in the state arena (no destroy callback, as core), or on the heap of a window's local
+  state. A state whose counts are in another arena than the combine's is copied into the combine's arena first, as
+  core does. The first value of each key holding a VARIANT is kept exactly in an arena encoding (`AppendExactValue`
+  in `value_key.cpp`: raw bytes per type, ENUM through its label, GEOMETRY and GEOGRAPHY through WKB, a DECIMAL wider
+  than 38 digits through its digits, a type with an alias through its cast) and built back in the finalize. mode
+  breaks ties by the first value seen, and
   over a window frame by the first in the frame, as core. INTERVAL values count normalized for mode (a bare
   INTERVAL) and entropy (also nested), as stored for histogram, as core. Types holding a VARIANT are keyed by their
   value key: the native `histogram(x)` lists them in value-key order, not in SQL order. The native entropy sums over
@@ -116,6 +123,11 @@ Each row lists the blocker that is left; a function can have several.
   no call that binds a scalar comparison, and the value key orders by type text and value text. The only route left,
   `CreateAggregate("min")` run over two-row groups for every comparison (and every bin sort, per group), was not
   taken. Recorded in `test_binned_histogram.test` (3 statements) and `variant_cast_type_null.test` (1).
+- **Parity loss: mode, histogram and histogram_exact refuse a UNION with repeated member types next to a VARIANT**
+  (a not-implemented error naming the function), where core keeps the value. The first value is kept encoded, and the
+  C++ API has no call that builds a UNION value of a given member: a member converts by `Cast`, which cannot tell
+  repeated member types apart. A `Value::CreateUnion(factory, type, tag, member)` is a candidate C++ API follow-up.
+  entropy keeps no values and supports them. Recorded in `frequency_aggregates_variant_exact.test` (3 statements).
 - **Engine helpers have to be duplicated** (as ICU did): Date/Timestamp/Interval arithmetic, StrfTime, Hugeint and
   Decimal casts, sort keys, string utilities, `VectorOperations::Hash`, the client's PCG generator (`random()` seeds
   its own generator from `Context::NextRandomSeed`, so the values after `setseed()` only match core's if the

@@ -10,8 +10,8 @@
 
 // histogram(x), written against the stable C++ API: the count of each value of x, as a MAP in the order of the
 // values. A GROUP BY or an ungrouped aggregate computes it from the count of each value (`SetFrequencyExpression`);
-// the callbacks below count the values themselves for windows, list_aggregate and exported states. The binned
-// histogram(x, bins) is in histogram_exact.cpp.
+// the callbacks below count the values themselves for windows, list_aggregate and exported states, in the state arena.
+// The binned histogram(x, bins) is in histogram_exact.cpp.
 
 namespace duckdb {
 namespace core_functions_v2 {
@@ -47,6 +47,9 @@ void HistogramBind(AggregateFunction::BindInput &input) {
 	}
 	// the values compare as their keys, which order them as SQL does
 	auto format = CountFormatOf(type, IntervalEquality::STORED);
+	if (format.kind == CountKind::VALUE) {
+		CheckExactValueType(type, "histogram");
+	}
 	input.SetBindData<HistogramBindData>(std::move(type), format);
 }
 
@@ -62,11 +65,6 @@ void HistogramUpdate(AggregateFunction::UpdateInput &input) {
 void HistogramCombine(AggregateFunction::CombineInput &input) {
 	const auto &format = input.GetBindData<HistogramBindData>().format;
 	DispatchCount(format.kind, [&](auto kind) { CombineCountStates<decltype(kind)::value>(input); });
-}
-
-void HistogramDestroy(AggregateFunction::DestroyInput &input) {
-	const auto &format = input.GetBindData<HistogramBindData>().format;
-	DispatchCount(format.kind, [&](auto kind) { DestroyCountStates<decltype(kind)::value>(input); });
 }
 
 template <CountKind KIND>
@@ -90,9 +88,11 @@ void HistogramFinalizeTyped(AggregateFunction::FinalizeInput &input, const Histo
 	auto count_data = map_entries.GetChild(1).GetDataMutable<uint64_t>();
 	auto list_data = result.GetDataMutable<list_entry_t>();
 	auto validity = result.GetValidityMutable();
-	CountWriter writer(data.format, data.type, keys);
+	auto factory = input.GetFactory();
+	CountWriter writer(data.format, data.type, keys, factory);
 
-	std::vector<const CountMapEntry<KIND> *> sorted;
+	using Entry = typename CountMap<KIND>::value_type;
+	std::vector<const Entry *> sorted;
 	idx_t current = old_size;
 	for (idx_t i = 0; i < state_count; i++) {
 		auto &entry = list_data[offset + i];
@@ -107,8 +107,7 @@ void HistogramFinalizeTyped(AggregateFunction::FinalizeInput &input, const Histo
 		for (auto &count : *counts) {
 			sorted.push_back(&count);
 		}
-		std::sort(sorted.begin(), sorted.end(),
-		          [](const CountMapEntry<KIND> *a, const CountMapEntry<KIND> *b) { return a->first < b->first; });
+		std::sort(sorted.begin(), sorted.end(), [](const Entry *a, const Entry *b) { return a->first < b->first; });
 		for (auto count : sorted) {
 			writer.Write<KIND>(current, *count);
 			count_data[current] = count->second.count;
@@ -140,7 +139,6 @@ void RegisterHistogramFunctions(cxx::Extension &extension, cxx::Factory &factory
 	    .SetUpdateCallback(HistogramUpdate)
 	    .SetCombineCallback(HistogramCombine)
 	    .SetFinalizeCallback(HistogramFinalize)
-	    .SetDestroyCallback(HistogramDestroy)
 	    .SetOrderDependence(AggregateFunction::OrderDependence::INDEPENDENT);
 	extension.Register(function);
 	RegisterBinnedHistogramFunctions(extension, factory);
