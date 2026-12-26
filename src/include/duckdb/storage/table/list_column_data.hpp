@@ -99,6 +99,10 @@ protected:
 
 private:
 	uint64_t FetchListOffset(idx_t row_idx);
+	//! The length of all lists, if the statistics show that no list is NULL and all lists have the same length
+	optional_idx GetFixedListLength() const;
+	//! Scans lists of a fixed length without reading the list offsets
+	idx_t ScanFixedLength(ColumnScanState &state, Vector &result, idx_t count, idx_t list_length);
 };
 
 } // namespace duckdb

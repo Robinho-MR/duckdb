@@ -1,0 +1,92 @@
+# name: test/sql/storage/fixed_length_list_scan.test
+# description: Test scanning and skipping lists of a fixed length from storage without reading their offsets
+# group: [storage]
+
+load {TEST_DIR}/fixed_length_list_scan.db readwrite v2.1.0
+
+statement ok
+PRAGMA disable_checkpoint_on_shutdown;
+
+statement ok
+PRAGMA debug_verify_vector = 'none';
+
+statement ok
+CREATE TABLE fixed AS SELECT i, [i, i + 1, i + 2] AS l, [{'a': i}] AS st FROM range(300000) t(i);
+
+# lists of different lengths within and across row groups, including empty lists
+statement ok
+CREATE TABLE mixed AS SELECT i, CASE WHEN i < 130000 THEN [i, i] WHEN i < 200000 THEN [i, i, i] ELSE [] END AS l FROM range(260000) t(i);
+
+statement ok
+CREATE TABLE with_null AS SELECT i, CASE WHEN i = 5 THEN NULL ELSE [i, i] END AS l FROM range(10000) t(i);
+
+statement ok
+CHECKPOINT;
+
+restart
+
+query I
+SELECT DISTINCT vector_type(l) FROM fixed
+----
+FIXED_LENGTH_LIST_VECTOR
+
+query IIII
+SELECT count(*), sum(len(l)), sum(l[3]), sum(len(st)) FROM fixed
+----
+300000	900000	45000450000	300000
+
+# sparse reads skip over the lists of whole vectors and row groups
+query II
+SELECT count(*), sum(l[3]) FROM fixed WHERE i % 4999 = 0
+----
+61	9148292
+
+query II
+SELECT count(*), sum(l[1]) FROM fixed WHERE i % 2049 = 5
+----
+147	21988554
+
+query II
+SELECT count(*), sum(st[1].a) FROM fixed WHERE i BETWEEN 130000 AND 130003 OR i > 299990
+----
+13	3219961
+
+# lists of different lengths in the same row group
+query II
+SELECT count(*), sum(len(l)) FROM mixed WHERE i % 1111 = 3
+----
+235	425
+
+query II
+SELECT count(*), sum(i) FROM mixed WHERE i BETWEEN 129000 AND 131000 AND len(l) = 3
+----
+1001	130630500
+
+query I
+SELECT l FROM mixed WHERE i IN (129999, 130000, 199999, 200000) ORDER BY i
+----
+[129999, 129999]
+[130000, 130000, 130000]
+[199999, 199999, 199999]
+[]
+
+# the statistics cannot skip the offsets with NULL lists: only the vectors without NULL lists are fixed length
+query I
+SELECT DISTINCT vector_type(l) FROM with_null ORDER BY ALL
+----
+FIXED_LENGTH_LIST_VECTOR
+FLAT_VECTOR
+
+query II
+SELECT count(*), sum(len(l)) FROM with_null WHERE i % 7 = 5
+----
+1428	2854
+
+# scanning after rows were appended with another length
+statement ok
+INSERT INTO fixed VALUES (300000, [1], [{'a': 1}]);
+
+query II
+SELECT count(*), sum(len(l)) FROM fixed WHERE i % 100000 = 0
+----
+4	10
