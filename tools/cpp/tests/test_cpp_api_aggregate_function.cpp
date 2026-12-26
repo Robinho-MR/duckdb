@@ -510,7 +510,8 @@ TEST_CASE("Stable C++API: aggregate function properties", "[cpp_api]") {
 	    .SetStability(FunctionStability::CONSISTENT_WITHIN_QUERY)
 	    .SetCollationHandling(FunctionCollationHandling::IGNORE)
 	    .SetOrderDependence(AggregateFunction::OrderDependence::INDEPENDENT)
-	    .SetDistinctDependence(AggregateFunction::DistinctDependence::INDEPENDENT);
+	    .SetDistinctDependence(AggregateFunction::DistinctDependence::INDEPENDENT)
+	    .SetGenericProperty("test.generic_property", Value::Create(factory, varchar_t("value")));
 	conn.Register(function);
 
 	REQUIRE(CollectBigInts(conn.Execute("SELECT prop_sum(r::INTEGER) FROM range(1000) t(r)")) ==
