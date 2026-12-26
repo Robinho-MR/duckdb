@@ -112,14 +112,4 @@ struct CombineAggrFun {
 	static AggregateFunction GetFunction();
 };
 
-struct EntropyFun {
-	static constexpr const char *Name = "entropy";
-	static constexpr const char *Parameters = "x";
-	static constexpr const char *Description = "Returns the log-2 entropy of count input-values.";
-	static constexpr const char *Example = "";
-	static constexpr const char *Categories = "";
-
-	static AggregateFunctionSet GetFunctions();
-};
-
 } // namespace duckdb

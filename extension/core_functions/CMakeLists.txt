@@ -18,6 +18,8 @@ add_library(
   core_functions_v2 OBJECT
   core_functions_v2.cpp
   value_key.cpp
+  aggregate/holistic/mode.cpp
+  aggregate/nested/histogram.cpp
   aggregate/nested/histogram_exact.cpp
   scalar/list/list_aggregate.cpp
   scalar/list/list_distinct.cpp

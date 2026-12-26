@@ -1,5 +1,3 @@
-add_subdirectory(nested)
-add_subdirectory(holistic)
 add_subdirectory(distributive)
 
 add_library_unity(duckdb_func_aggr OBJECT bignum_aggregates.cpp

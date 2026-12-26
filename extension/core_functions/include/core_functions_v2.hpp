@@ -76,6 +76,12 @@ void RegisterListDistinctFunctions(cxx::Extension &extension, cxx::Factory &fact
 void RegisterStartsWithFunctions(cxx::Extension &extension, cxx::Factory &factory);
 //! histogram_exact
 void RegisterHistogramExactFunctions(cxx::Extension &extension, cxx::Factory &factory);
+//! histogram(x, bins), registered by RegisterHistogramFunctions
+void RegisterBinnedHistogramFunctions(cxx::Extension &extension, cxx::Factory &factory);
+//! histogram, both overloads
+void RegisterHistogramFunctions(cxx::Extension &extension, cxx::Factory &factory);
+//! mode and entropy
+void RegisterModeFunctions(cxx::Extension &extension, cxx::Factory &factory);
 
 } // namespace core_functions_v2
 } // namespace duckdb

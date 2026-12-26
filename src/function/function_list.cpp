@@ -1,8 +1,6 @@
 #include "duckdb/function/function_list.hpp"
 
 #include "duckdb/function/aggregate/distributive_functions.hpp"
-#include "duckdb/function/aggregate/holistic_functions.hpp"
-#include "duckdb/function/aggregate/nested_functions.hpp"
 #include "duckdb/function/scalar/blob_functions.hpp"
 #include "duckdb/function/scalar/debug_functions.hpp"
 #include "duckdb/function/scalar/union_functions.hpp"
@@ -179,7 +177,6 @@ static const StaticFunctionDefinition function[] = {
 	DUCKDB_SCALAR_FUNCTION_SET_ALIAS(DivideFun),
 	DUCKDB_SCALAR_FUNCTION_SET(EncodeFun),
 	DUCKDB_SCALAR_FUNCTION_ALIAS(EndsWithFun),
-	DUCKDB_AGGREGATE_FUNCTION_SET(EntropyFun),
 	DUCKDB_SCALAR_FUNCTION(ErrorFun),
 	DUCKDB_SCALAR_FUNCTION(ExtensionRepositoryUrl),
 	DUCKDB_WINDOW_FUNCTION(FillFun),
@@ -190,7 +187,6 @@ static const StaticFunctionDefinition function[] = {
 	DUCKDB_SCALAR_FUNCTION(GetVariableFun),
 	DUCKDB_SCALAR_FUNCTION(HasErrorFun),
 	DUCKDB_SCALAR_FUNCTION(HashFun),
-	DUCKDB_AGGREGATE_FUNCTION_SET(HistogramFun),
 	DUCKDB_SCALAR_FUNCTION(HivePartitionComponentFun),
 	DUCKDB_SCALAR_FUNCTION(IlikeEscapeFun),
 	DUCKDB_SCALAR_FUNCTION(IndexKeyFun),
@@ -225,7 +221,6 @@ static const StaticFunctionDefinition function[] = {
 	DUCKDB_SCALAR_FUNCTION_SET(MD5NumberFun),
 	DUCKDB_AGGREGATE_FUNCTION_SET(MinFun),
 	DUCKDB_SCALAR_FUNCTION_SET_ALIAS(ModFun),
-	DUCKDB_AGGREGATE_FUNCTION_SET(ModeFun),
 	DUCKDB_SCALAR_FUNCTION_SET_ALIAS(MultiplyFun),
 	DUCKDB_SCALAR_FUNCTION(NextvalFun),
 	DUCKDB_SCALAR_FUNCTION(NFCNormalizeFun),
