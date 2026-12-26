@@ -10298,6 +10298,45 @@ struct duckdb_v2_interval_t {
 
 /* --- Enums for aggregate --- */
 
+/*!
+ * How the states of an aggregate function relate to their state type, set with
+ * `duckdb_v2_aggregate_function_set_state_type()` or `duckdb_v2_aggregate_function_bind_set_state_type()`.
+ *
+ * An aggregate with a state type can export its states as values (`EXPORT_STATE`), read such values back (`finalize`,
+ * `combine`, `combine_aggr`), and take part in the plans that move states between operators, such as combining the
+ * states of grouping sets or of a common subplan, and pushing a partial aggregate below a join. With the `VALUE` and
+ * `OPTIONAL_VALUE` layouts, the engine reads and writes the states itself, which also lets it use perfect hash
+ * aggregation for the function.
+ */
+typedef enum DUCKDB_V2_AGGREGATE_STATE_LAYOUT {
+	//! The states have no state type, the default. The aggregate cannot export its states.
+	DUCKDB_V2_AGGREGATE_STATE_LAYOUT_NONE = 0,
+
+	/*!
+	 * A state begins with a value of the state type, stored as the C type of the corresponding vector data (e.g.
+	 * `int64_t` for BIGINT, `double` for DOUBLE, `bool` for BOOLEAN), and a STRUCT as the C struct with one member per
+	 * field, in order, with the natural alignment of the platform. The state type must have a constant size: it
+	 * consists of STRUCTs and of types with a fixed size, and no VARCHAR, BLOB, LIST, ARRAY or MAP. The value must fit
+	 * in the state size reported by the size callback.
+	 */
+	DUCKDB_V2_AGGREGATE_STATE_LAYOUT_VALUE = 1,
+
+	/*!
+	 * Like `VALUE`, followed by a `bool` that tells whether the value is set: the state begins with the C struct `{ T
+	 * value; bool is_set; }`. A state whose flag is false exports as NULL, and a NULL value imports as a state whose
+	 * flag is false.
+	 */
+	DUCKDB_V2_AGGREGATE_STATE_LAYOUT_OPTIONAL_VALUE = 2,
+
+	/*!
+	 * The state type can be any type. The function converts its states itself: the callback set with
+	 * `duckdb_v2_aggregate_function_set_state_export_callback()` writes states as values of the state type, and the
+	 * callback set with `duckdb_v2_aggregate_function_set_state_import_callback()` reads them back.
+	 */
+	DUCKDB_V2_AGGREGATE_STATE_LAYOUT_CUSTOM = 3,
+	DUCKDB_V2_AGGREGATE_STATE_LAYOUT_MAX_ENUM = 0x7FFFFFFF,
+} DUCKDB_V2_AGGREGATE_STATE_LAYOUT;
+
 /* --- Struct forward declarations for aggregate --- */
 
 /* --- Types for aggregate --- */
@@ -10369,7 +10408,8 @@ typedef struct _duckdb_v2_aggregate_function_combine_info {
 /*!
  * A borrowed opaque handle to the arguments supplied to an aggregate function during the "finalize" phase. The
  * "finalize" callback receives this handle and can use it to access the aggregate states and the result vector and
- * offset to write their final values to.
+ * offset to write their final values to. The state export callback (see
+ * `duckdb_v2_aggregate_function_set_state_export_callback()`) receives it too, with a result vector of the state type.
  */
 typedef struct _duckdb_v2_aggregate_function_finalize_info {
 	void *internal_ptr;
@@ -10383,6 +10423,15 @@ typedef struct _duckdb_v2_aggregate_function_finalize_info {
 typedef struct _duckdb_v2_aggregate_function_destroy_info {
 	void *internal_ptr;
 } * duckdb_v2_aggregate_function_destroy_info_handle;
+
+/*!
+ * A borrowed opaque handle to the arguments supplied to an aggregate function when exported states are read back into
+ * aggregate states. The "import" callback receives this handle and can use it to access the vector of exported states
+ * and the aggregate states to read them into.
+ */
+typedef struct _duckdb_v2_aggregate_function_import_info {
+	void *internal_ptr;
+} * duckdb_v2_aggregate_function_import_info_handle;
 
 /* --- Constants for aggregate --- */
 
@@ -10414,6 +10463,9 @@ typedef void (*duckdb_v2_aggregate_function_finalize_callback_fn)(
 
 typedef void (*duckdb_v2_aggregate_function_destroy_callback_fn)(duckdb_v2_aggregate_function_destroy_info_handle info,
                                                                  duckdb_v2_error_info_handle *err);
+
+typedef void (*duckdb_v2_aggregate_function_import_callback_fn)(duckdb_v2_aggregate_function_import_info_handle info,
+                                                                duckdb_v2_error_info_handle *err);
 
 /* --- Functions for aggregate --- */
 
@@ -10781,6 +10833,81 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_aggregate_function_set_stats_callback(
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 /*!
+ * Sets the state type of the aggregate function and how its states are laid out, see
+ * `DUCKDB_V2_AGGREGATE_STATE_LAYOUT`.
+ *
+ * The state type is the type of the values the states export as: `EXPORT_STATE` wraps it in an `AGGREGATE_STATE` type,
+ * and `finalize`, `combine` and `combine_aggr` read such values back into states. The type applies to every call site,
+ * unless the bind callback replaces it with `duckdb_v2_aggregate_function_bind_set_state_type()`, e.g. when it depends
+ * on the argument types. The `CUSTOM` layout requires the export and import callbacks, set with
+ * `duckdb_v2_aggregate_function_set_state_export_callback()` and
+ * `duckdb_v2_aggregate_function_set_state_import_callback()`. The type is borrowed and copied.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param function The function to set the state type of.
+ * @param state_type The state type, a fully defined concrete type. Borrowed for the call only. Ignored, and may be
+ * null, when `layout` is `NONE`.
+ * @param layout How the states relate to the state type.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_aggregate_function_set_state_type(duckdb_v2_aggregate_function_handle function,
+                                                                         duckdb_v2_logical_type_handle state_type,
+                                                                         DUCKDB_V2_AGGREGATE_STATE_LAYOUT layout,
+                                                                         duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Sets the callback that exports states of the `CUSTOM` layout, see `duckdb_v2_aggregate_function_set_state_type()`.
+ *
+ * The callback is a finalize callback whose result vector has the state type: state `i` must be written into row
+ * `offset + i` of the result vector, as a value the import callback reads back into an equal state. It must not modify
+ * the states, which can still be read afterwards. Must be set together with the import callback.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param function The function to set the export callback of.
+ * @param callback The export callback to set.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_aggregate_function_set_state_export_callback(
+    duckdb_v2_aggregate_function_handle function, duckdb_v2_aggregate_function_finalize_callback_fn callback,
+    duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Sets the callback that imports states of the `CUSTOM` layout, see `duckdb_v2_aggregate_function_set_state_type()`.
+ *
+ * The callback reads the rows of a vector of the state type, as written by the export callback, into aggregate states:
+ * row `i` into state `i`. The states were initialized by the init callback, and a NULL row must leave its state
+ * unchanged. The input is only valid during the callback: the states must copy all data they keep. The engine destroys
+ * the imported states with the destroy callback once it no longer needs them. Must be set together with the export
+ * callback.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param function The function to set the import callback of.
+ * @param callback The import callback to set.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_aggregate_function_set_state_import_callback(
+    duckdb_v2_aggregate_function_handle function, duckdb_v2_aggregate_function_import_callback_fn callback,
+    duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
  * Sets the concrete return type of the call site being bound.
  *
  * Overrides the return type declared in the signature. Register the function with an ANY return type and set the
@@ -10799,6 +10926,57 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_aggregate_function_set_stats_callback(
 DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_aggregate_function_bind_set_return_type(
     duckdb_v2_aggregate_function_bind_info_handle info, duckdb_v2_logical_type_handle return_type,
     duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Sets the state type of the call site being bound and how its states are laid out, see
+ * `DUCKDB_V2_AGGREGATE_STATE_LAYOUT`.
+ *
+ * Replaces the state type set with `duckdb_v2_aggregate_function_set_state_type()` for this call site. The `NONE`
+ * layout removes the state type, so the call site cannot export its states. The `CUSTOM` layout requires the export and
+ * import callbacks of the function. A `VALUE` or `OPTIONAL_VALUE` layout must fit in the state size the size callback
+ * reports for this call site. The type is borrowed and copied.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The bind info handle.
+ * @param state_type The state type, a fully defined concrete type. Borrowed for the call only. Ignored, and may be
+ * null, when `layout` is `NONE`.
+ * @param layout How the states relate to the state type.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_aggregate_function_bind_set_state_type(
+    duckdb_v2_aggregate_function_bind_info_handle info, duckdb_v2_logical_type_handle state_type,
+    DUCKDB_V2_AGGREGATE_STATE_LAYOUT layout, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Records the value that argument `index` is rebound with when an exported state of this call site is read back.
+ *
+ * `finalize`, `combine` and `combine_aggr` rebind the function of an exported state with a NULL for every argument, of
+ * the argument's type. Use this for the arguments the bind reads as constants, e.g. a separator or a quantile: the
+ * rebind passes the recorded value instead, so the bind sees it again. The value is stored in the exported state's
+ * type. Record it in the form core aggregates do, so that their exported states and those of the call site read back
+ * alike. The bind fails when the call site ends up without a state type. The value is borrowed and copied.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The bind info handle.
+ * @param index The index of the argument, in `[0, argument count)`, as the bind callback numbers them.
+ * @param value The value to rebind the argument with. Borrowed for the call only.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR
+duckdb_v2_aggregate_function_bind_set_state_constant(duckdb_v2_aggregate_function_bind_info_handle info, idx_t index,
+                                                     duckdb_v2_value_handle value, duckdb_v2_error_info_handle *err);
 #endif
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
@@ -11308,6 +11486,92 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_aggregate_function_destroy_get_state_coun
  */
 DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_aggregate_function_destroy_get_states(
     duckdb_v2_aggregate_function_destroy_info_handle info, void ***states, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves the user data set via `duckdb_v2_aggregate_function_set_user_data()`.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The import info handle.
+ * @param data Receives the user data pointer, or null if none was set.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_aggregate_function_import_get_user_data(
+    duckdb_v2_aggregate_function_import_info_handle info, void **data, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves the bind data set by the function's bind callback.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The import info handle.
+ * @param data Receives the bind data pointer, or null if none was set.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_aggregate_function_import_get_bind_data(
+    duckdb_v2_aggregate_function_import_info_handle info, void **data, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Returns the number of states to import into, which is the number of rows of the input vector.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The import info handle.
+ * @param count Receives the number of states.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_aggregate_function_import_get_state_count(
+    duckdb_v2_aggregate_function_import_info_handle info, idx_t *count, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Returns the states to import into, one pointer per row of the input vector. The states are initialized, and distinct.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The import info handle.
+ * @param states Receives the array of state pointers, borrowed for the callback duration.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_aggregate_function_import_get_states(
+    duckdb_v2_aggregate_function_import_info_handle info, void ***states, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Returns the vector of exported states to import, of the state type. Read-only.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The import info handle.
+ * @param vector Receives the input vector, borrowed for the callback duration.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR
+duckdb_v2_aggregate_function_import_get_input(duckdb_v2_aggregate_function_import_info_handle info,
+                                              duckdb_v2_vector_handle *vector, duckdb_v2_error_info_handle *err);
 #endif
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
