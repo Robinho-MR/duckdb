@@ -1747,10 +1747,10 @@ functions:
 
       A multi-file function registered with `[[connection_register_multi_file_function]]` or
       `[[extension_register_multi_file_function]]` binds the function it wraps for each of the first files of a scan
-      (the `maximum_sample_files` option of the call sets how many) and combines the columns they bound to by name,
-      taking the highest type of every column. It invokes the callback with the bind data of those files when it needs
-      more than that - e.g. to determine the schema of the scan as if all sampled files had been one - and the callback
-      can declare the combined columns and the bind data every file of the scan is bound with from then on. Without a
+      (see `[[multi_file_function_set_maximum_sample_files]]`) and combines the columns they bound to by name, taking
+      the highest type of every column. It invokes the callback with the bind data of those files when it needs more
+      than that - e.g. to determine the schema of the scan as if all sampled files had been one - and the callback can
+      declare the combined columns and the bind data every file of the scan is bound with from then on. Without a
       callback the columns of the files are combined by name only, and every file is bound on its own.
     parameters:
       function:
@@ -2182,6 +2182,31 @@ functions:
         type: idx
         description: The length of `extension` in bytes. `extension` need not be null-terminated and may be NULL only
           when this is 0.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  multi_file_function_set_maximum_sample_files:
+    lifecycle:
+      - ["unstable", "v2.0.0", "2026-12-26"]
+    description: |
+      Sets how many files the function samples by default to determine the schema of a scan.
+
+      Optional: without it only the first file is sampled. The single-file function is bound for each of the sampled
+      files and, when it has a combine schema callback (see `[[table_function_set_combine_schema_callback]]`), the
+      schemas of the files are combined with it. The multi-file function declares the `maximum_sample_files` and
+      `files_to_sniff` parameters itself: a call that passes `maximum_sample_files` samples that many files instead of
+      this default. The count must be at least 1; the maximum `idx_t` samples all files.
+    parameters:
+      function:
+        type: multi_file_function
+        description: The function to set the number of sampled files of.
+      count:
+        type: idx
+        description: The number of files to sample by default.
       err:
         type: error_info
         indirection: 1

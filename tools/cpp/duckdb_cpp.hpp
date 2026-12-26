@@ -6416,6 +6416,13 @@ public:
 	/// directory then reads the files with that extension inside it.
 	auto SetFileExtension(const std::string &extension) & -> MultiFileFunction &;
 
+	/// Sets how many files are sampled by default to determine the schema of a scan. Defaults to 1. The single-file
+	/// function is bound for each of the sampled files and, when it has a combine schema callback
+	/// (`TableFunction::SetCombineSchemaCallback`), their schemas are combined with it. A call's
+	/// `maximum_sample_files` option overrides it. The maximum `idx_t` samples all files. Unstable API.
+	/// @throws InvalidInputException When the count is 0.
+	auto SetMaximumSampleFiles(idx_t count) & -> MultiFileFunction &;
+
 private:
 	explicit MultiFileFunction(void *impl);
 	//! Moves what the callbacks need into the C handle, right before it is registered.

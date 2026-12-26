@@ -1921,6 +1921,8 @@ typedef struct {
 	 duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_table_function_bind_set_require_rebind)
 	(duckdb_v2_table_function_bind_info_handle info, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_multi_file_function_set_maximum_sample_files)
+	(duckdb_v2_multi_file_function_handle function, idx_t count, duckdb_v2_error_info_handle *err);
 } duckdb_ext_api_v2;
 
 //===--------------------------------------------------------------------===//
@@ -2785,6 +2787,8 @@ inline duckdb_ext_api_v2 CreateAPIv2(void) {
 	result.duckdb_v2_file_frame_scanner_get_frame_count = duckdb_v2_file_frame_scanner_get_frame_count;
 	result.duckdb_v2_file_frame_scanner_scan = duckdb_v2_file_frame_scanner_scan;
 	result.duckdb_v2_table_function_bind_set_require_rebind = duckdb_v2_table_function_bind_set_require_rebind;
+	result.duckdb_v2_multi_file_function_set_maximum_sample_files =
+	    duckdb_v2_multi_file_function_set_maximum_sample_files;
 	return result;
 }
 

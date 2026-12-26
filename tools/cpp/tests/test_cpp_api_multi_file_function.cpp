@@ -166,7 +166,7 @@ private:
 	fs::path directory;
 };
 
-void RegisterKv(Connection &conn, bool combine, bool register_single = true) {
+void RegisterKv(Connection &conn, bool combine, bool register_single = true, idx_t sample_files = 1) {
 	auto &factory = conn.GetFactory();
 	auto single = TableFunction::Create(factory);
 	single.SetName("cpp_kv_single");
@@ -188,6 +188,9 @@ void RegisterKv(Connection &conn, bool combine, bool register_single = true) {
 		multi.SetSingleFileFunction(single);
 	}
 	multi.SetName("cpp_kv").SetFileExtension("kv");
+	if (sample_files > 1) {
+		multi.SetMaximumSampleFiles(sample_files);
+	}
 	conn.Register(multi);
 }
 
@@ -277,6 +280,31 @@ TEST_CASE("Stable C++API: multi-file function samples the number of files its op
 	REQUIRE(combine_files == 3);
 }
 
+TEST_CASE("Stable C++API: multi-file function sets its default number of sampled files", "[cpp_api][multi_file]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	RegisterKv(conn, true, true, 8);
+	KvFiles files;
+
+	// the default samples every file
+	ResetObserved();
+	REQUIRE(CollectKvRow(conn.Execute("SELECT d FROM cpp_kv('" + files.Glob() + "') ORDER BY d"), 1) ==
+	        std::vector<int64_t> {0, 0, 1});
+	REQUIRE(combine_calls == 1);
+	REQUIRE(combine_files == 3);
+
+	// the option of a call overrides the default
+	ResetObserved();
+	REQUIRE(CollectKvRow(conn.Execute("SELECT * FROM cpp_kv('" + files.Glob() + "', maximum_sample_files = 1)"), 1)
+	            .size() == 3);
+	REQUIRE(combine_calls == 0);
+	ResetObserved();
+	REQUIRE(
+	    CollectKvRow(conn.Execute("SELECT b FROM cpp_kv('" + files.Glob() + "', maximum_sample_files = 2) ORDER BY b"),
+	                 1) == std::vector<int64_t> {0, 0, 1});
+	REQUIRE(combine_files == 2);
+}
+
 TEST_CASE("Stable C++API: multi-file function over an unregistered single-file function", "[cpp_api][multi_file]") {
 	auto db = Instance(":memory:");
 	auto conn = db.Connect();
@@ -297,6 +325,8 @@ TEST_CASE("Stable C++API: multi-file function over an unregistered single-file f
 TEST_CASE("Stable C++API: multi-file function refusals", "[cpp_api][multi_file]") {
 	auto db = Instance(":memory:");
 	auto conn = db.Connect();
+	auto multi = MultiFileFunction::Create(conn.GetFactory());
+	REQUIRE_THROWS_MATCHES(multi.SetMaximumSampleFiles(0), Exception, HasErrorCode(DUCKDB_V2_ERROR_INPUT_INVALID));
 
 	// no expected schema outside of a multi-file scan
 	auto single = TableFunction::Create(conn.GetFactory());

@@ -969,6 +969,9 @@ public:
 		if (!file_extension.empty()) {
 			settings.glob_input = FileGlobInput(FileGlobOptions::FALLBACK_GLOB, file_extension);
 		}
+		if (maximum_sample_files.IsValid()) {
+			settings.maximum_sample_files = maximum_sample_files.GetIndex();
+		}
 		auto single_file = SelectSingleFileFunction(std::move(single_file_overloads));
 		if (single_file.function == CV2DataSourceExec && single_file.function_info) {
 			auto &single_file_info = single_file.function_info->Cast<CV2TableFunctionInfo>();
@@ -1020,6 +1023,7 @@ public:
 	unique_ptr<CV2TableFunction> single_file_table;
 	string reader_type;
 	string file_extension;
+	optional_idx maximum_sample_files;
 };
 
 static auto Convert(duckdb_v2_multi_file_function_handle func) -> CV2MultiFileFunction * {
@@ -1960,3 +1964,14 @@ duckdb_v2_table_function_combine_schema_set_bind_data(duckdb_v2_table_function_c
 //----------------------------------------------------------------------------------------------------------------------
 // Multi-file functions
 //----------------------------------------------------------------------------------------------------------------------
+
+DUCKDB_V2_ERROR duckdb_v2_multi_file_function_set_maximum_sample_files(duckdb_v2_multi_file_function_handle function,
+                                                                       idx_t count, duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(function);
+	return WithErrorHandler(err, [&]() {
+		if (count == 0) {
+			throw duckdb::InvalidInputException("The number of sampled files must be at least 1.");
+		}
+		Convert(function)->maximum_sample_files = count;
+	});
+}

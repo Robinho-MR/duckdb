@@ -18361,7 +18361,7 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_table_function_set_operator(duckdb_v2_tab
  *
  * A multi-file function registered with `duckdb_v2_connection_register_multi_file_function()` or
  * `duckdb_v2_extension_register_multi_file_function()` binds the function it wraps for each of the first files of a
- * scan (the `maximum_sample_files` option of the call sets how many) and combines the columns they bound to by name,
+ * scan (see `duckdb_v2_multi_file_function_set_maximum_sample_files()`) and combines the columns they bound to by name,
  * taking the highest type of every column. It invokes the callback with the bind data of those files when it needs more
  * than that - e.g. to determine the schema of the scan as if all sampled files had been one - and the callback can
  * declare the combined columns and the bind data every file of the scan is bound with from then on. Without a callback
@@ -18724,6 +18724,29 @@ duckdb_v2_multi_file_function_set_reader_type(duckdb_v2_multi_file_function_hand
 DUCKDB_C_API DUCKDB_V2_ERROR
 duckdb_v2_multi_file_function_set_file_extension(duckdb_v2_multi_file_function_handle function, const char *extension,
                                                  idx_t extension_length, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Sets how many files the function samples by default to determine the schema of a scan.
+ *
+ * Optional: without it only the first file is sampled. The single-file function is bound for each of the sampled files
+ * and, when it has a combine schema callback (see `duckdb_v2_table_function_set_combine_schema_callback()`), the
+ * schemas of the files are combined with it. The multi-file function declares the `maximum_sample_files` and
+ * `files_to_sniff` parameters itself: a call that passes `maximum_sample_files` samples that many files instead of this
+ * default. The count must be at least 1; the maximum `idx_t` samples all files.
+ *
+ * history:
+ * - unstable: v2.0.0
+ *
+ * @param function The function to set the number of sampled files of.
+ * @param count The number of files to sample by default.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_multi_file_function_set_maximum_sample_files(
+    duckdb_v2_multi_file_function_handle function, idx_t count, duckdb_v2_error_info_handle *err);
 #endif
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
