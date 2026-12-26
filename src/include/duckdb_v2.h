@@ -1624,6 +1624,25 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_option_get_alias(duckdb_v2_option_handle 
 
 /* --- Enums for connection --- */
 
+/*!
+ * Which part of a context's search path `duckdb_v2_context_get_search_path()` reads. The search path lists the schemas
+ * the binder looks in, in order, for a name that names no schema.
+ */
+typedef enum DUCKDB_V2_SEARCH_PATH {
+	//! One entry: the default schema, where unqualified names are created (`USE`, `SET schema`).
+	DUCKDB_V2_SEARCH_PATH_DEFAULT = 0,
+
+	//! The entries `SET search_path` and `USE` set, in order, without the implicit ones.
+	DUCKDB_V2_SEARCH_PATH_SET = 1,
+
+	/*!
+	 * Every entry searched, in order: the temporary schema, the entries set, the default database's default schema and
+	 * the system schemas.
+	 */
+	DUCKDB_V2_SEARCH_PATH_FULL = 2,
+	DUCKDB_V2_SEARCH_PATH_MAX_ENUM = 0x7FFFFFFF,
+} DUCKDB_V2_SEARCH_PATH;
+
 /* --- Struct forward declarations for connection --- */
 
 /* --- Types for connection --- */
@@ -1707,6 +1726,94 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_connection_create_in_transaction(duckdb_v
  * @return DUCKDB_V2_ERROR
  */
 DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_context_interrupt_check(duckdb_v2_context_handle context,
+                                                               duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves the text of the statement a context is running: the value of `current_query()`.
+ *
+ * A statement of a multi-statement query reports its own text. Fails with `ERROR_INPUT_INVALID` when the context runs
+ * no statement.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param context The context whose statement to read.
+ * @param out_text Receives the text, a VARCHAR value. Owned by the caller; destroy via `duckdb_v2_value_destroy()`.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_context_get_query_text(duckdb_v2_context_handle context,
+                                                              duckdb_v2_value_handle *out_text,
+                                                              duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves the id of a context's transaction: the value of `txid_current()`.
+ *
+ * The id is unique within the database instance and the same for every statement of the transaction. Fails with
+ * `ERROR_INPUT_INVALID` when the context has no active transaction.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param context The context whose transaction to read.
+ * @param id Receives the transaction id.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_context_get_transaction_id(duckdb_v2_context_handle context, uint64_t *id,
+                                                                  duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves the name of a context's default database: the value of `current_database()`, the database a name that names
+ * no database is looked up in.
+ *
+ * Fails with `ERROR_CATALOG` when the default database was detached, or when no database is attached.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param context The context to read.
+ * @param out_name Receives the name, a VARCHAR value. Owned by the caller; destroy via `duckdb_v2_value_destroy()`.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_context_get_default_database(duckdb_v2_context_handle context,
+                                                                    duckdb_v2_value_handle *out_name,
+                                                                    duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves a context's search path, or a part of it: the schemas the binder looks in for a name that names no schema,
+ * in the order it looks.
+ *
+ * The result is a `LIST(STRUCT("catalog" VARCHAR, "schema" VARCHAR))` value, one element per entry. `catalog` is NULL
+ * for an entry that names no database: its schema is looked up in the default database
+ * (`duckdb_v2_context_get_default_database()`). `schema` is the schema name; a nested schema is named by its path, the
+ * names joined with dots and quoted where required. Names are identifiers: compare them case-insensitively.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param context The context to read.
+ * @param part Which part of the search path to read.
+ * @param out_path Receives the entries, a LIST value. Owned by the caller; destroy via `duckdb_v2_value_destroy()`.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_context_get_search_path(duckdb_v2_context_handle context,
+                                                               DUCKDB_V2_SEARCH_PATH part,
+                                                               duckdb_v2_value_handle *out_path,
                                                                duckdb_v2_error_info_handle *err);
 #endif
 
