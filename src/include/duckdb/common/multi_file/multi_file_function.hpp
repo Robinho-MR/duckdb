@@ -160,8 +160,9 @@ public:
 		result->bind_data = interface.InitializeBindData(*result, std::move(options_p));
 		result->interface = std::move(interface_p);
 
-		// without files, a 'schema' option still gives the columns: binding it reads no file
-		if (IsEmptyResult(*result) && result->file_options.schema.empty()) {
+		// without files, a 'schema' option still gives the columns: binding it reads no file. The schema is checked
+		// first, as asking a lazily built file list whether it is empty expands it
+		if (result->file_options.schema.empty() && IsEmptyResult(*result)) {
 			result->types.emplace_back(LogicalType::BOOLEAN);
 			result->names.emplace_back("empty");
 			result->columns = MultiFileColumnDefinition::ColumnsFromNamesAndTypes(result->names, result->types);
@@ -1548,7 +1549,7 @@ public:
 		auto &bind_data = bind_data_p->Cast<MultiFileBindData>();
 		virtual_column_map_t result;
 		// with a 'schema' option, a scan without files still binds the reader and with it its virtual columns
-		if (IsEmptyResult(bind_data) && bind_data.file_options.schema.empty()) {
+		if (bind_data.file_options.schema.empty() && IsEmptyResult(bind_data)) {
 			return result;
 		}
 		MultiFileReader::GetVirtualColumns(context, bind_data.reader_bind, result);
