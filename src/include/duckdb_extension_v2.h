@@ -2331,6 +2331,18 @@ typedef struct {
 	DUCKDB_V2_ERROR(*duckdb_v2_table_function_bind_get_expected_column_type)
 	(duckdb_v2_table_function_bind_info_handle info, idx_t index, duckdb_v2_logical_type_handle *type,
 	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_context_crypto_cipher_create)
+	(duckdb_v2_context_handle context, DUCKDB_V2_CRYPTO_CIPHER cipher, DUCKDB_V2_CRYPTO_MODE mode, const uint8_t *key,
+	 idx_t key_length, duckdb_v2_crypto_cipher_handle *stream, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_context_crypto_hash)
+	(duckdb_v2_context_handle context, DUCKDB_V2_CRYPTO_HASH_FUNCTION function, const uint8_t *data, idx_t length,
+	 uint8_t *digest, idx_t digest_capacity, idx_t *digest_length, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_context_crypto_hmac)
+	(duckdb_v2_context_handle context, DUCKDB_V2_CRYPTO_HASH_FUNCTION function, const uint8_t *key, idx_t key_length,
+	 const uint8_t *data, idx_t length, uint8_t *mac, idx_t mac_capacity, idx_t *mac_length,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_context_crypto_random_bytes)
+	(duckdb_v2_context_handle context, uint8_t *data, idx_t length, duckdb_v2_error_info_handle *err);
 #endif
 	// capigen:end appended
 } duckdb_ext_api_v2;
@@ -5298,6 +5310,18 @@ typedef struct {
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_table_function_bind_get_expected_column_type                                                         \
 	duckdb_ext_api.duckdb_v2_table_function_bind_get_expected_column_type
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_context_crypto_cipher_create duckdb_ext_api.duckdb_v2_context_crypto_cipher_create
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_context_crypto_hash duckdb_ext_api.duckdb_v2_context_crypto_hash
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_context_crypto_hmac duckdb_ext_api.duckdb_v2_context_crypto_hmac
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_context_crypto_random_bytes duckdb_ext_api.duckdb_v2_context_crypto_random_bytes
 #endif
 // capigen:end appended
 #endif // DUCKDB_BUILD_STATIC_EXTENSION

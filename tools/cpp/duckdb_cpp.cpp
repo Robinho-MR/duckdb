@@ -239,6 +239,10 @@ struct HandleTraits<ObjectCache> {
 	using handle = duckdb_v2_object_cache_handle;
 };
 template <>
+struct HandleTraits<Cipher> {
+	using handle = duckdb_v2_crypto_cipher_handle;
+};
+template <>
 struct HandleTraits<FileHandle> {
 	using handle = duckdb_v2_file_handle;
 };
@@ -1568,6 +1572,86 @@ auto Instance::RegisterCryptoProvider(std::unique_ptr<CryptoProvider> provider) 
 	ProviderHandle holder;
 	BuildProvider(holder, factory, std::move(provider));
 	CheckedAPICall(duckdb_v2_instance_register_crypto_provider, handle(), holder.provider);
+}
+
+static_assert(static_cast<int>(CryptoCipher::AES_GCM) == DUCKDB_V2_CRYPTO_CIPHER_AES_GCM, "CryptoCipher mismatch");
+static_assert(static_cast<int>(CryptoCipher::AES_CTR) == DUCKDB_V2_CRYPTO_CIPHER_AES_CTR, "CryptoCipher mismatch");
+static_assert(static_cast<int>(CryptoMode::ENCRYPT) == DUCKDB_V2_CRYPTO_MODE_ENCRYPT, "CryptoMode mismatch");
+static_assert(static_cast<int>(CryptoMode::DECRYPT) == DUCKDB_V2_CRYPTO_MODE_DECRYPT, "CryptoMode mismatch");
+
+auto Instance::CreateCipher(CryptoCipher cipher, CryptoMode mode, const uint8_t *key, idx_t key_length) const
+    -> Cipher {
+	duckdb_v2_crypto_cipher_handle stream = nullptr;
+	CheckedAPICall(duckdb_v2_crypto_cipher_create, handle(), static_cast<DUCKDB_V2_CRYPTO_CIPHER>(cipher),
+	               static_cast<DUCKDB_V2_CRYPTO_MODE>(mode), key, key_length, &stream);
+	return detail::HandleFactory::Make<Cipher>(stream);
+}
+
+auto Instance::RandomBytes(uint8_t *out, idx_t length) const -> void {
+	CheckedAPICall(duckdb_v2_crypto_random_bytes, handle(), out, length);
+}
+
+auto Context::CreateCipher(CryptoCipher cipher, CryptoMode mode, const uint8_t *key, idx_t key_length) const -> Cipher {
+	duckdb_v2_crypto_cipher_handle stream = nullptr;
+	CheckedAPICall(duckdb_v2_context_crypto_cipher_create, handle(), static_cast<DUCKDB_V2_CRYPTO_CIPHER>(cipher),
+	               static_cast<DUCKDB_V2_CRYPTO_MODE>(mode), key, key_length, &stream);
+	return detail::HandleFactory::Make<Cipher>(stream);
+}
+
+auto Context::RandomBytes(uint8_t *out, idx_t length) const -> void {
+	CheckedAPICall(duckdb_v2_context_crypto_random_bytes, handle(), out, length);
+}
+
+static_assert(static_cast<int>(CryptoHashFunction::MD5) == DUCKDB_V2_CRYPTO_HASH_MD5, "CryptoHashFunction mismatch");
+static_assert(static_cast<int>(CryptoHashFunction::SHA1) == DUCKDB_V2_CRYPTO_HASH_SHA1, "CryptoHashFunction mismatch");
+static_assert(static_cast<int>(CryptoHashFunction::SHA256) == DUCKDB_V2_CRYPTO_HASH_SHA256,
+              "CryptoHashFunction mismatch");
+
+auto Context::Hash(CryptoHashFunction function, const uint8_t *data, idx_t length) const -> std::vector<uint8_t> {
+	const auto c_function = static_cast<DUCKDB_V2_CRYPTO_HASH_FUNCTION>(function);
+	idx_t size = 0;
+	CheckedAPICall(duckdb_v2_crypto_hash_digest_size, c_function, &size);
+	std::vector<uint8_t> digest(size);
+	idx_t written = 0;
+	CheckedAPICall(duckdb_v2_context_crypto_hash, handle(), c_function, data, length, digest.data(), digest.size(),
+	               &written);
+	digest.resize(written);
+	return digest;
+}
+
+auto Context::Hmac(CryptoHashFunction function, const uint8_t *key, idx_t key_length, const uint8_t *data,
+                   idx_t length) const -> std::vector<uint8_t> {
+	const auto c_function = static_cast<DUCKDB_V2_CRYPTO_HASH_FUNCTION>(function);
+	idx_t size = 0;
+	CheckedAPICall(duckdb_v2_crypto_hash_digest_size, c_function, &size);
+	std::vector<uint8_t> mac(size);
+	idx_t written = 0;
+	CheckedAPICall(duckdb_v2_context_crypto_hmac, handle(), c_function, key, key_length, data, length, mac.data(),
+	               mac.size(), &written);
+	mac.resize(written);
+	return mac;
+}
+
+Cipher::Cipher(void *impl) : Handle(static_cast<duckdb_v2_crypto_cipher_handle>(impl)) {
+}
+
+Cipher::~Cipher() {
+	auto stream = handle();
+	duckdb_v2_crypto_cipher_destroy(&stream);
+}
+
+auto Cipher::Init(const uint8_t *iv, idx_t iv_length, const uint8_t *aad, idx_t aad_length) -> void {
+	CheckedAPICall(duckdb_v2_crypto_cipher_init, handle(), iv, iv_length, aad, aad_length);
+}
+
+auto Cipher::Update(const uint8_t *in, idx_t in_length, uint8_t *out, idx_t out_capacity) -> idx_t {
+	idx_t written = 0;
+	CheckedAPICall(duckdb_v2_crypto_cipher_update, handle(), in, in_length, out, out_capacity, &written);
+	return written;
+}
+
+auto Cipher::Finalize(uint8_t *tag, idx_t tag_length) -> void {
+	CheckedAPICall(duckdb_v2_crypto_cipher_finalize, handle(), tag, tag_length);
 }
 
 auto Connection::Register(ReplacementScan &replacement_scan) -> void {

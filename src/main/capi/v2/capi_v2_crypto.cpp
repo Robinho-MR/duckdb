@@ -4,6 +4,7 @@
 #include "duckdb/common/mutex.hpp"
 #include "duckdb/common/no_destructor.hpp"
 #include "duckdb/main/config.hpp"
+#include "duckdb/main/database.hpp"
 
 namespace duckdb::capiv2 {
 
@@ -374,8 +375,48 @@ static const uint8_t *NonNullBuffer(const uint8_t *buffer) {
 	return buffer ? buffer : &EMPTY;
 }
 
+//! Random bytes from the database's provider, which must be secure for writing
+static void CV2RandomBytes(DatabaseInstance &db, uint8_t *data, idx_t length) {
+	auto util = db.GetEncryptionUtil(false);
+	auto state = util->CreateEncryptionState(duckdb::make_uniq<duckdb::EncryptionStateMetadata>(
+	    duckdb::EncryptionTypes::GCM, 16, duckdb::EncryptionTypes::EncryptionVersion::V0_1));
+	state->GenerateRandomData(data, length);
+}
+
 static DatabaseInstance &GetInstance(duckdb_v2_instance_handle instance) {
 	return *Convert(instance)->GetDatabase().instance;
+}
+
+//! Hashes with the database's provider, returning the digest size
+static idx_t CV2Hash(DatabaseInstance &db, DUCKDB_V2_CRYPTO_HASH_FUNCTION function, const uint8_t *data, idx_t length,
+                     uint8_t *digest, idx_t digest_capacity) {
+	auto hash_function = ConvertHashFunction(function);
+	auto size = duckdb::CryptoHash::GetDigestSize(hash_function);
+	if (digest_capacity < size) {
+		throw duckdb::Exception(duckdb::ExceptionType::OBJECT_SIZE, "digest_capacity is smaller than the digest");
+	}
+	auto util = db.GetEncryptionUtil(true);
+	if (!util->SupportsHash(hash_function)) {
+		throw duckdb::NotImplementedException("The crypto provider does not support this hash function");
+	}
+	util->Hash(hash_function, NonNullBuffer(data), length, digest);
+	return size;
+}
+
+//! Computes an HMAC with the database's provider, returning the MAC size
+static idx_t CV2Hmac(DatabaseInstance &db, DUCKDB_V2_CRYPTO_HASH_FUNCTION function, const uint8_t *key,
+                     idx_t key_length, const uint8_t *data, idx_t length, uint8_t *mac, idx_t mac_capacity) {
+	auto hash_function = ConvertHashFunction(function);
+	auto size = duckdb::CryptoHash::GetDigestSize(hash_function);
+	if (mac_capacity < size) {
+		throw duckdb::Exception(duckdb::ExceptionType::OBJECT_SIZE, "mac_capacity is smaller than the MAC");
+	}
+	auto util = db.GetEncryptionUtil(true);
+	if (!util->SupportsHmac(hash_function)) {
+		throw duckdb::NotImplementedException("The crypto provider does not support HMAC with this hash function");
+	}
+	util->Hmac(hash_function, NonNullBuffer(key), key_length, NonNullBuffer(data), length, mac);
+	return size;
 }
 
 } // namespace duckdb::capiv2
@@ -423,17 +464,23 @@ DUCKDB_V2_ERROR duckdb_v2_crypto_hash(duckdb_v2_instance_handle instance, DUCKDB
 	}
 	*digest_length = 0;
 	return WithErrorHandler(err, [&]() {
-		auto hash_function = ConvertHashFunction(function);
-		auto size = duckdb::CryptoHash::GetDigestSize(hash_function);
-		if (digest_capacity < size) {
-			throw duckdb::Exception(duckdb::ExceptionType::OBJECT_SIZE, "digest_capacity is smaller than the digest");
-		}
-		auto util = GetInstance(instance).GetEncryptionUtil(true);
-		if (!util->SupportsHash(hash_function)) {
-			throw duckdb::NotImplementedException("The crypto provider does not support this hash function");
-		}
-		util->Hash(hash_function, NonNullBuffer(data), length, digest);
-		*digest_length = size;
+		*digest_length = CV2Hash(GetInstance(instance), function, data, length, digest, digest_capacity);
+	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_context_crypto_hash(duckdb_v2_context_handle context, DUCKDB_V2_CRYPTO_HASH_FUNCTION function,
+                                              const uint8_t *data, idx_t length, uint8_t *digest, idx_t digest_capacity,
+                                              idx_t *digest_length, duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(context);
+	DUCKDB_CHECK_ARG(digest);
+	DUCKDB_CHECK_ARG(digest_length);
+	if (length > 0) {
+		DUCKDB_CHECK_ARG(data);
+	}
+	*digest_length = 0;
+	return WithErrorHandler(err, [&]() {
+		auto &db = duckdb::DatabaseInstance::GetDatabase(Convert(context)->context);
+		*digest_length = CV2Hash(db, function, data, length, digest, digest_capacity);
 	});
 }
 
@@ -452,17 +499,27 @@ DUCKDB_V2_ERROR duckdb_v2_crypto_hmac(duckdb_v2_instance_handle instance, DUCKDB
 	}
 	*mac_length = 0;
 	return WithErrorHandler(err, [&]() {
-		auto hash_function = ConvertHashFunction(function);
-		auto size = duckdb::CryptoHash::GetDigestSize(hash_function);
-		if (mac_capacity < size) {
-			throw duckdb::Exception(duckdb::ExceptionType::OBJECT_SIZE, "mac_capacity is smaller than the MAC");
-		}
-		auto util = GetInstance(instance).GetEncryptionUtil(true);
-		if (!util->SupportsHmac(hash_function)) {
-			throw duckdb::NotImplementedException("The crypto provider does not support HMAC with this hash function");
-		}
-		util->Hmac(hash_function, NonNullBuffer(key), key_length, NonNullBuffer(data), length, mac);
-		*mac_length = size;
+		*mac_length = CV2Hmac(GetInstance(instance), function, key, key_length, data, length, mac, mac_capacity);
+	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_context_crypto_hmac(duckdb_v2_context_handle context, DUCKDB_V2_CRYPTO_HASH_FUNCTION function,
+                                              const uint8_t *key, idx_t key_length, const uint8_t *data, idx_t length,
+                                              uint8_t *mac, idx_t mac_capacity, idx_t *mac_length,
+                                              duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(context);
+	DUCKDB_CHECK_ARG(mac);
+	DUCKDB_CHECK_ARG(mac_length);
+	if (key_length > 0) {
+		DUCKDB_CHECK_ARG(key);
+	}
+	if (length > 0) {
+		DUCKDB_CHECK_ARG(data);
+	}
+	*mac_length = 0;
+	return WithErrorHandler(err, [&]() {
+		auto &db = duckdb::DatabaseInstance::GetDatabase(Convert(context)->context);
+		*mac_length = CV2Hmac(db, function, key, key_length, data, length, mac, mac_capacity);
 	});
 }
 
@@ -470,12 +527,7 @@ DUCKDB_V2_ERROR duckdb_v2_crypto_random_bytes(duckdb_v2_instance_handle instance
                                               duckdb_v2_error_info_handle *err) {
 	DUCKDB_CHECK_ARG(instance);
 	DUCKDB_CHECK_ARG(data);
-	return WithErrorHandler(err, [&]() {
-		auto util = GetInstance(instance).GetEncryptionUtil(false);
-		auto state = util->CreateEncryptionState(duckdb::make_uniq<duckdb::EncryptionStateMetadata>(
-		    duckdb::EncryptionTypes::GCM, 16, duckdb::EncryptionTypes::EncryptionVersion::V0_1));
-		state->GenerateRandomData(data, length);
-	});
+	return WithErrorHandler(err, [&]() { CV2RandomBytes(GetInstance(instance), data, length); });
 }
 
 DUCKDB_V2_ERROR duckdb_v2_crypto_cipher_create(duckdb_v2_instance_handle instance, DUCKDB_V2_CRYPTO_CIPHER cipher,
@@ -488,6 +540,29 @@ DUCKDB_V2_ERROR duckdb_v2_crypto_cipher_create(duckdb_v2_instance_handle instanc
 	*stream = nullptr;
 	return WithErrorHandler(err, [&]() {
 		auto result = duckdb::make_uniq<CV2Cipher>(GetInstance(instance), cipher, mode, key, key_length);
+		*stream = Convert(result.release());
+	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_context_crypto_random_bytes(duckdb_v2_context_handle context, uint8_t *data, idx_t length,
+                                                      duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(context);
+	DUCKDB_CHECK_ARG(data);
+	return WithErrorHandler(
+	    err, [&]() { CV2RandomBytes(duckdb::DatabaseInstance::GetDatabase(Convert(context)->context), data, length); });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_context_crypto_cipher_create(duckdb_v2_context_handle context, DUCKDB_V2_CRYPTO_CIPHER cipher,
+                                                       DUCKDB_V2_CRYPTO_MODE mode, const uint8_t *key, idx_t key_length,
+                                                       duckdb_v2_crypto_cipher_handle *stream,
+                                                       duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(context);
+	DUCKDB_CHECK_ARG(key);
+	DUCKDB_CHECK_ARG(stream);
+	*stream = nullptr;
+	return WithErrorHandler(err, [&]() {
+		auto &db = duckdb::DatabaseInstance::GetDatabase(Convert(context)->context);
+		auto result = duckdb::make_uniq<CV2Cipher>(db, cipher, mode, key, key_length);
 		*stream = Convert(result.release());
 	});
 }
