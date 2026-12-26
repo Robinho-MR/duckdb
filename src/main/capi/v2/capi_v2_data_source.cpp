@@ -9,6 +9,7 @@
 #include "duckdb/execution/partition_info.hpp"
 #include "duckdb/function/partition_stats.hpp"
 #include "duckdb/main/profiler/metrics.hpp"
+#include "duckdb/main/query_profiler.hpp"
 #include "duckdb/parallel/async_result.hpp"
 #include "duckdb/parallel/pipeline.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
@@ -899,6 +900,10 @@ static auto CV2DataSourceGetMetrics(TableFunctionGetMetricsInput &input) -> void
 
 	for (auto &metric : args.out_metrics) {
 		CV2TableApplyMetric(input.operator_metrics, metric.first, metric.second);
+		if (metric.first == MetricOperatorBytesScanned::Name) {
+			// the query's running total, kept with profiling disabled, as the built-in readers do
+			QueryProfiler::Get(input.context).TrackBytesScanned(metric.second);
+		}
 	}
 }
 
