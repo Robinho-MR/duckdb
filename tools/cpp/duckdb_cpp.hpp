@@ -9107,6 +9107,15 @@ public:
 		/// A column alias. Borrowed, valid only for the call.
 		/// @param index Alias index in [0, GetColumnAliasCount()).
 		auto GetColumnAlias(idx_t index) const -> std::string_view;
+		/// How many columns the query of the view was bound to, aliases applied. 0 when the view is created
+		/// without binding its query (`DEFER_BINDING`).
+		auto GetColumnCount() const -> idx_t;
+		/// The name of a bound column, its alias if the view declares one. Borrowed, valid only for the call.
+		/// @param index Column index in [0, GetColumnCount()).
+		auto GetColumnName(idx_t index) const -> std::string_view;
+		/// The type of a bound column.
+		/// @param index Column index in [0, GetColumnCount()).
+		auto GetColumnType(idx_t index) const -> LogicalType;
 
 	private:
 		ViewCreateInput(void *info, void *view_info, void *transaction, void *context)
