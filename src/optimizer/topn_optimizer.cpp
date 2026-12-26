@@ -11,6 +11,9 @@
 #include "duckdb/execution/operator/join/join_filter_pushdown.hpp"
 #include "duckdb/optimizer/join_filter_pushdown_optimizer.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
+#include "duckdb/planner/expression/bound_constant_expression.hpp"
+#include "duckdb/planner/expression/bound_function_expression.hpp"
+#include "duckdb/planner/operator/logical_projection.hpp"
 #include "duckdb/storage/table/scan_state.hpp"
 #include "duckdb/common/optional_ptr.hpp"
 #include "duckdb/common/sorting/topn_heap.hpp"
@@ -18,6 +21,88 @@
 namespace duckdb {
 
 TopN::TopN(ClientContext &context_p) : context(context_p) {
+}
+
+namespace {
+
+bool IsFiniteConstant(const Expression &expr, const LogicalType &type) {
+	if (expr.GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) {
+		return false;
+	}
+	auto &value = expr.Cast<BoundConstantExpression>().GetValue();
+	return !value.IsNull() && value.type() == type && Value::IsFinite(value.GetValue<double>());
+}
+
+//! The input x of "x + c", "c + x" or "x - c" for a finite FLOAT or DOUBLE constant c, else nullptr. Floating-point
+//! rounding keeps the order of x: rows that x orders apart either keep their order or become ties. NULL and NaN stay
+//! where they are.
+optional_ptr<const Expression> GetOrderPreservingInput(const Expression &expr) {
+	if (expr.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
+		return nullptr;
+	}
+	auto &type = expr.GetReturnType();
+	if (type.id() != LogicalTypeId::FLOAT && type.id() != LogicalTypeId::DOUBLE) {
+		return nullptr;
+	}
+	auto &call = expr.Cast<BoundFunctionExpression>();
+	auto &function = call.Function();
+	auto &catalog = function.GetCatalogName();
+	auto &schema = function.GetSchemaName();
+	if ((!catalog.empty() && !(catalog == SYSTEM_CATALOG)) || (!schema.empty() && !(schema == DEFAULT_SCHEMA))) {
+		return nullptr;
+	}
+	auto &children = call.GetChildren();
+	if (children.size() != 2 || children[0]->GetReturnType() != type || children[1]->GetReturnType() != type) {
+		return nullptr;
+	}
+	const auto &name = function.GetName().GetIdentifierName();
+	if ((name == "+" || name == "-") && IsFiniteConstant(*children[1], type)) {
+		return children[0].get();
+	}
+	if (name == "+" && IsFiniteConstant(*children[0], type)) {
+		return children[1].get();
+	}
+	return nullptr;
+}
+
+} // namespace
+
+bool TopN::NormalizeOrderKey(LogicalTopN &op) {
+	// only the last key: ties of an earlier key are broken by the keys after it
+	auto &order = op.orders.back();
+	auto &child = *op.children[0];
+	if (order.expression->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF ||
+	    child.type != LogicalOperatorType::LOGICAL_PROJECTION) {
+		auto input = GetOrderPreservingInput(*order.expression);
+		if (!input) {
+			return false;
+		}
+		while (auto next = GetOrderPreservingInput(*input)) {
+			input = next;
+		}
+		order.expression = input->Copy();
+		return true;
+	}
+	// the key is usually a column of the projection below: order by a new column, as others may use the old one
+	auto &projection = child.Cast<LogicalProjection>();
+	auto &binding = order.expression->Cast<BoundColumnRefExpression>().Binding();
+	const auto column = binding.column_index.GetIndex();
+	if (binding.table_index != projection.table_index || column >= projection.expressions.size()) {
+		return false;
+	}
+	auto input = GetOrderPreservingInput(*projection.expressions[column]);
+	if (!input) {
+		return false;
+	}
+	while (auto next = GetOrderPreservingInput(*input)) {
+		input = next;
+	}
+	auto key = input->Copy();
+	auto type = key->GetReturnType();
+	projection.expressions.push_back(std::move(key));
+	const ColumnBinding key_binding(projection.table_index, ProjectionIndex(projection.expressions.size() - 1));
+	order.expression = make_uniq<BoundColumnRefExpression>(std::move(type), key_binding);
+	return true;
 }
 
 bool TopN::CanOptimize(LogicalOperator &op, optional_ptr<ClientContext> context) {
@@ -211,7 +296,11 @@ unique_ptr<LogicalOperator> TopN::Optimize(unique_ptr<LogicalOperator> op) {
 		}
 	}
 	if (op->type == LogicalOperatorType::LOGICAL_TOP_N) {
-		PushdownDynamicFilters(op->Cast<LogicalTopN>());
+		auto &top_n = op->Cast<LogicalTopN>();
+		if (NormalizeOrderKey(top_n)) {
+			normalized_order_keys = true;
+		}
+		PushdownDynamicFilters(top_n);
 	}
 
 	for (auto &child : op->children) {

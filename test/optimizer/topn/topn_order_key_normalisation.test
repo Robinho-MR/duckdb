@@ -1,0 +1,144 @@
+# name: test/optimizer/topn/topn_order_key_normalisation.test
+# description: A Top-N orders by x instead of x + c, c + x or x - c for a FLOAT or DOUBLE x and a finite constant c
+# group: [topn]
+
+statement ok
+CREATE TABLE t AS SELECT i, (i * 7919 % 1000)::DOUBLE AS d, (i * 7919 % 1000)::FLOAT AS f FROM range(1000) r(i);
+
+statement ok
+INSERT INTO t VALUES (1000, NULL, NULL), (1001, 'nan', 'nan'), (1002, 'inf', 'inf'), (1003, '-inf', '-inf');
+
+# the Top-N orders by d itself, so it can push a dynamic filter on d into the scan
+query II
+EXPLAIN SELECT i FROM t ORDER BY d + 1 LIMIT 3
+----
+physical_plan	<REGEX>:.*Dynamic Filter.*
+
+query II
+EXPLAIN SELECT i FROM t ORDER BY 1 + f LIMIT 3
+----
+physical_plan	<REGEX>:.*Dynamic Filter.*
+
+query II
+EXPLAIN SELECT i FROM t ORDER BY (d - 0.5) + 2 DESC LIMIT 3
+----
+physical_plan	<REGEX>:.*Dynamic Filter.*
+
+# integers can overflow, and other arithmetic changes the order: no rewrite
+query II
+EXPLAIN SELECT i FROM t ORDER BY i + 1 LIMIT 3
+----
+physical_plan	<!REGEX>:.*Dynamic Filter.*
+
+query II
+EXPLAIN SELECT i FROM t ORDER BY 1 - d LIMIT 3
+----
+physical_plan	<!REGEX>:.*Dynamic Filter.*
+
+query II
+EXPLAIN SELECT i FROM t ORDER BY d * 2 LIMIT 3
+----
+physical_plan	<!REGEX>:.*Dynamic Filter.*
+
+# an infinite constant is not dropped: inf + -inf is NaN
+query II
+EXPLAIN SELECT i FROM t ORDER BY d + 'inf'::DOUBLE LIMIT 3
+----
+physical_plan	<!REGEX>:.*Dynamic Filter.*
+
+# the results are those of the original order, including NULL, NaN and infinities
+query I
+SELECT i FROM t ORDER BY d + 1 LIMIT 4
+----
+1003
+0
+679
+358
+
+query I
+SELECT i FROM t ORDER BY 1 + d LIMIT 4
+----
+1003
+0
+679
+358
+
+query I
+SELECT i FROM t ORDER BY d - 0.5 LIMIT 4
+----
+1003
+0
+679
+358
+
+query I
+SELECT i FROM t ORDER BY (d + 1) + 2 LIMIT 4
+----
+1003
+0
+679
+358
+
+query I
+SELECT i FROM t ORDER BY f + 1 LIMIT 4
+----
+1003
+0
+679
+358
+
+query I
+SELECT i FROM t ORDER BY d + 1 DESC LIMIT 4
+----
+1001
+1002
+321
+642
+
+query I
+SELECT i FROM t ORDER BY d + 1 NULLS FIRST LIMIT 4
+----
+1000
+1003
+0
+679
+
+query I
+SELECT i FROM t ORDER BY d + 1 LIMIT 3 OFFSET 2
+----
+679
+358
+37
+
+query I
+SELECT i FROM t WHERE i > 500 ORDER BY d + 1 LIMIT 4
+----
+1003
+679
+716
+753
+
+# the original column is still there for whoever uses it
+query RI
+SELECT d + 1 AS e, i FROM t ORDER BY e LIMIT 3
+----
+-inf	1003
+1.0	0
+2.0	679
+
+# only the last key is rewritten: ties of an earlier key are broken by the later ones
+query I
+SELECT i FROM t ORDER BY i % 2, d + 1 LIMIT 4
+----
+0
+358
+716
+74
+
+query I
+SELECT i FROM t ORDER BY 1 - d LIMIT 4
+----
+1002
+321
+642
+963
