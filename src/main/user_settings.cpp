@@ -200,6 +200,17 @@ idx_t GlobalUserSettings::AddExtensionOption(const Identifier &name, ExtensionOp
 	return setting_index;
 }
 
+void GlobalUserSettings::ReplaceExtensionOption(const Identifier &name, ExtensionOption extension_option) {
+	lock_guard<mutex> l(lock);
+	auto entry = extension_parameters.find(name);
+	if (entry == extension_parameters.end()) {
+		throw InternalException("Cannot replace extension option \"%s\": it is not registered", name);
+	}
+	extension_option.setting_index = entry->second.setting_index;
+	entry->second = std::move(extension_option);
+	++settings_version;
+}
+
 identifier_map_t<ExtensionOption> GlobalUserSettings::GetExtensionSettings() const {
 	lock_guard<mutex> l(lock);
 	return extension_parameters;
