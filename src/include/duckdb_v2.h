@@ -9323,7 +9323,8 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_stats_set_can_have_valid(duckdb_v2_stats_
  *
  * - numeric types (integers, floating point numbers, DECIMAL, dates, times, timestamps, INTERVAL, UUID, BOOLEAN): `min`
  * and `max`, values of the column's type;
- * - VARCHAR and BLOB: `min` and `max` (bounds in binary order, possibly truncated prefixes), `has_unicode`,
+ * - VARCHAR and BLOB: `min` and `max` (bounds in binary order, possibly truncated prefixes), `min_exact` and
+ * `max_exact` (`true` when that bound is the value itself rather than a prefix; absent otherwise), `has_unicode`,
  * `min_string_length`, `max_string_length` and `total_string_length`. A bound holds its bytes as they are: as a VARCHAR
  * for a VARCHAR column, unless a truncated prefix is not valid UTF-8, in which case it is a BLOB; as a BLOB for a BLOB
  * column. (`stats()` instead renders string bounds as text, with `\xNN` escapes for bytes outside printable ASCII);
@@ -9377,9 +9378,10 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_stats_get_value(duckdb_v2_stats_handle st
  * `duckdb_v2_value_create_bool()`. A bound is a value of the column's type, or one that casts to it: a DATE column
  * takes `duckdb_v2_value_create_date()` or the VARCHAR `'2024-01-01'`, but not a number. A string bound is taken as it
  * is: the bytes of a VARCHAR or BLOB value are the bound, nothing in them is interpreted (`'C:\temp'` is the seven
- * characters it shows), and a bound may be a truncated prefix, as a file format stores them. A geometry `types` list
- * names the types the column holds with the names `duckdb_v2_stats_get_value()` returns; a shredded `type` is a type
- * name such as `'INTEGER'` or `'DECIMAL(10, 2)'`.
+ * characters it shows), and a bound is taken as a possibly truncated prefix, as a file format may store them, unless
+ * the BOOLEAN field `min_exact` or `max_exact` says it is the value itself. A geometry `types` list names the types the
+ * column holds with the names `duckdb_v2_stats_get_value()` returns; a shredded `type` is a type name such as
+ * `'INTEGER'` or `'DECIMAL(10, 2)'`.
  *
  * The output of the SQL function `stats()` is accepted too: a VARIANT is read as the struct it holds, with the field
  * values cast as above. Note that `stats()` renders string bounds as text, with `\xNN` escapes for bytes outside

@@ -1703,6 +1703,51 @@ TEST_CASE("V2 stats: string bounds are the bytes they are given", "[capi_v2][sta
 	duckdb_v2_stats_destroy(&blobs);
 }
 
+TEST_CASE("V2 stats: a string bound can be marked exact", "[capi_v2][stats][statistics]") {
+	EnvFixture fx;
+
+	// Without its flag a bound is a truncated prefix: it bounds its extensions too, so a merge keeps 'ab' over 'abc'.
+	auto truncated = StatsOfText(fx.factory, "VARCHAR", nullptr);
+	auto longer = StatsOfText(fx.factory, "VARCHAR", nullptr);
+	REQUIRE(SetStatsSpec(fx.factory, truncated, Obj({{"min", Str("a")}, {"max", Str("ab")}}), nullptr) ==
+	        DUCKDB_V2_ERROR_NONE);
+	REQUIRE(SetStatsSpec(
+	            fx.factory, longer,
+	            Obj({{"min", Str("a")}, {"max", Str("abc")}, {"min_exact", Bool(true)}, {"max_exact", Bool(true)}}),
+	            nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(StatsText(truncated) ==
+	        "{'min': a, 'max': ab, 'has_unicode': true, 'has_null': true, 'has_no_null': true}");
+	REQUIRE(duckdb_v2_stats_merge(truncated, longer, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(StatsText(truncated) ==
+	        "{'min': a, 'max': ab, 'has_unicode': true, 'has_null': true, 'has_no_null': true}");
+
+	// An exact bound is the value itself: 'abc' lies above it.
+	auto exact = StatsOfText(fx.factory, "VARCHAR", nullptr);
+	REQUIRE(
+	    SetStatsSpec(fx.factory, exact,
+	                 Obj({{"min", Str("a")}, {"max", Str("ab")}, {"min_exact", Bool(true)}, {"max_exact", Bool(true)}}),
+	                 nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(StatsText(exact) == "{'min': a, 'max': ab, 'min_exact': true, 'max_exact': true, 'has_unicode': true, "
+	                            "'has_null': true, 'has_no_null': true}");
+	REQUIRE(duckdb_v2_stats_merge(exact, longer, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(StatsText(exact) == "{'min': a, 'max': abc, 'min_exact': true, 'max_exact': true, 'has_unicode': true, "
+	                            "'has_null': true, 'has_no_null': true}");
+
+	// A false flag is the default, and a flag without its bound is accepted.
+	auto flags_only = StatsOfText(fx.factory, "BLOB", nullptr);
+	REQUIRE(SetStatsSpec(fx.factory, flags_only,
+	                     Obj({{"max", Str("z")}, {"min_exact", Bool(true)}, {"max_exact", Bool(false)}}),
+	                     nullptr) == DUCKDB_V2_ERROR_NONE);
+	auto copy = CopyThroughValue(fx.factory, exact, "VARCHAR");
+	REQUIRE(StatsText(copy) == StatsText(exact));
+
+	duckdb_v2_stats_destroy(&copy);
+	duckdb_v2_stats_destroy(&flags_only);
+	duckdb_v2_stats_destroy(&exact);
+	duckdb_v2_stats_destroy(&longer);
+	duckdb_v2_stats_destroy(&truncated);
+}
+
 TEST_CASE("V2 stats: statistics of every kind round-trip through a value", "[capi_v2][stats][statistics]") {
 	EnvFixture fx;
 
