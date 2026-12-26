@@ -54,6 +54,26 @@ DUCKDB_V2_ERROR duckdb_v2_context_log(duckdb_v2_context_handle ctx, DUCKDB_V2_LO
 	});
 }
 
+DUCKDB_V2_ERROR duckdb_v2_context_get_query_id(duckdb_v2_context_handle ctx, idx_t *query_id, bool *present,
+                                               duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(ctx);
+	DUCKDB_CHECK_ARG(query_id);
+	DUCKDB_CHECK_ARG(present);
+	*query_id = 0;
+	*present = false;
+	return WithErrorHandler(err, [&]() {
+		auto &transaction = Convert(ctx)->context.transaction;
+		if (!transaction.HasActiveTransaction()) {
+			return;
+		}
+		auto active_query = transaction.GetActiveQuery();
+		if (active_query != duckdb::DConstants::INVALID_INDEX) {
+			*query_id = active_query;
+			*present = true;
+		}
+	});
+}
+
 DUCKDB_V2_ERROR duckdb_v2_instance_log(duckdb_v2_instance_handle instance, DUCKDB_V2_LOG_LEVEL level,
                                        const char *log_type, idx_t log_type_length, const char *message,
                                        idx_t message_length, duckdb_v2_error_info_handle *err) {
