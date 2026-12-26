@@ -10,6 +10,7 @@
 
 #include "duckdb/common/types.hpp"
 #include "duckdb/common/exception.hpp"
+#include "duckdb/common/error_data.hpp"
 #include "duckdb/common/type_util.hpp"
 #include "duckdb/common/types/cast_helpers.hpp"
 
@@ -76,12 +77,18 @@ template <>
 bool TryMultiplyOperator::Operation(interval_t left, double right, interval_t &result);
 
 struct MultiplyOperatorOverflowCheck {
+	template <class TA, class TB>
+	static inline ErrorData Error(TA left, TB right) {
+		return ErrorData(OutOfRangeException("Overflow in multiplication of %s (%s * %s)!",
+		                                     TypeIdToString(GetTypeId<TA>()), NumericHelper::ToString(left),
+		                                     NumericHelper::ToString(right)));
+	}
+
 	template <class TA, class TB, class TR>
 	static inline TR Operation(TA left, TB right) {
 		TR result;
 		if (!TryMultiplyOperator::Operation(left, right, result)) {
-			throw OutOfRangeException("Overflow in multiplication of %s (%s * %s)!", TypeIdToString(GetTypeId<TA>()),
-			                          NumericHelper::ToString(left), NumericHelper::ToString(right));
+			Error<TA, TB>(left, right).Throw();
 		}
 		return result;
 	}
