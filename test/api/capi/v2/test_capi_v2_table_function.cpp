@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cstring>
 #include <thread>
@@ -2469,6 +2470,93 @@ TEST_CASE("V2 table: stability property", "[capi_v2][table_function]") {
 	                                              nullptr) == DUCKDB_V2_ERROR_NONE);
 	TestDestroyTable(&function);
 	duckdb_v2_logical_type_destroy(&bigint);
+}
+
+// ===========================================================================
+// Expression filter pushdown: any predicate on one column becomes a filter of the scan, which the engine still applies.
+// ===========================================================================
+
+namespace {
+
+// Whether the plan has a filter operator: a box titled FILTER (or Filter), not the "Filters:" of a scan.
+bool PlanHasFilterOperator(duckdb_v2_connection_handle conn, const std::string &sql) {
+	bool found = false;
+	ForEachCell(conn, "EXPLAIN " + sql, [&](const duckdb_v2_vector_view &view, idx_t row) {
+		std::string plan(Convert(static_cast<const duckdb_v2_bytes *>(view.data)[row]));
+		for (auto &c : plan) {
+			c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+		}
+		found |= plan.find("\xe2\x94\x80 filter \xe2\x94\x80") != std::string::npos;
+	});
+	return found;
+}
+
+// How many predicates the filter pushdown callback was offered in its last call.
+idx_t expression_filters_offered = 0;
+
+void CountingPushdownCb(duckdb_v2_table_function_filter_pushdown_info_handle info, duckdb_v2_context_handle,
+                        duckdb_v2_error_info_handle *err) {
+	duckdb_v2_table_function_filter_pushdown_get_filter_count(info, &expression_filters_offered, err);
+}
+
+void RegisterExpressionFilters(duckdb_v2_connection_handle conn, std::string_view name, bool projection_pushdown,
+                               bool expression_filters) {
+	auto function = MakeTable(conn, name);
+	REQUIRE(duckdb_v2_table_function_set_bind_callback(function, ProjBindCb, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_data_source_set_init_global_callback(TestSourceOf(function), ProjInitGlobalCb, nullptr) ==
+	        DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_data_source_set_init_local_callback(TestSourceOf(function), ProjInitLocalCb, nullptr) ==
+	        DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_data_source_set_exec_callback(TestSourceOf(function), ProjExecCb, nullptr) ==
+	        DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_table_function_set_projection_pushdown(function, projection_pushdown, nullptr) ==
+	        DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_table_function_set_filter_pushdown_callback(function, CountingPushdownCb, nullptr) ==
+	        DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_table_function_set_expression_filter_pushdown(function, expression_filters, nullptr) ==
+	        DUCKDB_V2_ERROR_NONE);
+	REQUIRE(TestRegisterTable(conn, function, nullptr) == DUCKDB_V2_ERROR_NONE);
+	TestDestroyTable(&function);
+}
+
+} // namespace
+
+TEST_CASE("V2 table: expression filters reach a scan that reads its filters", "[capi_v2][table_function]") {
+	EnvFixture fx;
+	RegisterExpressionFilters(fx.conn, "expr_scan", true, true);
+	RegisterExpressionFilters(fx.conn, "expr_scan_off", true, false);
+	RegisterExpressionFilters(fx.conn, "expr_scan_unread", false, true);
+
+	// The same rows in a table, whose scan also takes expression filters
+	ExecSQL(fx.conn, "CREATE TABLE expr_native AS SELECT range AS x, range + 100 AS y, range + 200 AS z FROM range(3)");
+
+	using Cells = std::vector<int64_t>;
+	// The scan produces every row: the result is the engine applying the filter the scan was offered.
+	for (std::string_view predicate :
+	     {"x % 2 = 0", "abs(x - 1) = 1", "x = 0 OR x = 2", "x IS NOT DISTINCT FROM 0 OR x > 1"}) {
+		INFO(predicate);
+		std::string where = " WHERE " + std::string(predicate) + " ORDER BY x";
+		expression_filters_offered = 0;
+		REQUIRE(QueryCells(fx.conn, "SELECT x FROM expr_scan()" + where) == Cells {0, 2});
+		REQUIRE(expression_filters_offered == 1);
+		// The plan is that of a table: the engine keeps an OR above the optional filter it pushes
+		const bool table_keeps_filter = PlanHasFilterOperator(fx.conn, "SELECT x FROM expr_native" + where);
+		REQUIRE(table_keeps_filter == (predicate.find(" OR ") != std::string_view::npos));
+		REQUIRE(PlanHasFilterOperator(fx.conn, "SELECT x FROM expr_scan()" + where) == table_keeps_filter);
+		REQUIRE(ExplainContains(fx.conn, "EXPLAIN SELECT x FROM expr_scan()" + where, "Filters:"));
+		// Without the setting, or without reading the filters, the predicate stays above the scan.
+		REQUIRE(QueryCells(fx.conn, "SELECT x FROM expr_scan_off()" + where) == Cells {0, 2});
+		REQUIRE(PlanHasFilterOperator(fx.conn, "SELECT x FROM expr_scan_off()" + where));
+		REQUIRE(QueryCells(fx.conn, "SELECT x FROM expr_scan_unread()" + where) == Cells {0, 2});
+		REQUIRE(PlanHasFilterOperator(fx.conn, "SELECT x FROM expr_scan_unread()" + where));
+	}
+	// A predicate on two columns does not become a filter of the scan.
+	REQUIRE(QueryCells(fx.conn, "SELECT x FROM expr_scan() WHERE x + 200 < z ORDER BY x") == Cells {});
+	REQUIRE(QueryCells(fx.conn, "SELECT x FROM expr_scan() WHERE x + 200 = z ORDER BY x") == Cells {0, 1, 2});
+	REQUIRE(PlanHasFilterOperator(fx.conn, "SELECT x FROM expr_scan() WHERE x + 200 = z"));
+
+	REQUIRE(duckdb_v2_table_function_set_expression_filter_pushdown(nullptr, true, nullptr) ==
+	        DUCKDB_V2_ERROR_INPUT_INVALID);
 }
 
 } // namespace test_capi_v2

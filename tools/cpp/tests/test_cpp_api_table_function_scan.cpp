@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -977,4 +978,139 @@ TEST_CASE("Stable C++API: table function blocks its scan on tasks", "[cpp_api]")
 		// an exception a task throws fails the query
 		REQUIRE_THROWS_WITH(conn.Execute("SELECT * FROM cpp_tasks(3, 2)").Drain(), Catch::Contains("the task threw"));
 	}
+}
+
+namespace {
+
+void RegisterHintFunction(Connection &conn, const std::string &name, bool expression_filters,
+                          bool projection_pushdown = true) {
+	auto &factory = conn.GetFactory();
+	auto function = TableFunction::Create(factory);
+	function.SetName(name);
+	function.GetSignature().AddParameter("n", factory.ParseType("BIGINT"));
+	function.SetBindCallback(HintBindFunction)
+	    .SetInitGlobalCallback(HintInitGlobal)
+	    .SetExecCallback(HintExec)
+	    .SetProjectionPushdown(projection_pushdown)
+	    .SetFilterPushdownCallback(HintPushdown)
+	    .SetExpressionFilterPushdown(expression_filters);
+	conn.Register(function);
+}
+
+//! Whether the plan has a filter operator: a box titled FILTER (or Filter), not the "Filters:" of a scan
+bool PlanHasFilterOperator(Connection &conn, const std::string &sql) {
+	for (auto plan : CollectExplainValues(conn.Execute("EXPLAIN " + sql))) {
+		for (auto &c : plan) {
+			c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+		}
+		if (plan.find("\xe2\x94\x80 filter \xe2\x94\x80") != std::string::npos) {
+			return true;
+		}
+	}
+	return false;
+}
+
+} // namespace
+
+TEST_CASE("Stable C++API: expression filters reach the scan of a function that asks for them", "[cpp_api]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	RegisterHintFunction(conn, "cpp_expr_scan", true);
+	RegisterHintFunction(conn, "cpp_plain_scan", false);
+	// Without projection pushdown the function does not read the filters, so the setting has no effect
+	RegisterHintFunction(conn, "cpp_expr_unread", true, false);
+	// The same rows in a table, whose scan also takes expression filters
+	conn.Execute("CREATE TABLE cpp_expr_native AS SELECT range AS i, 2 * range AS j FROM range(20)").Drain();
+
+	for (std::string predicate :
+	     {"i = 1 OR i > 7", "i IS NOT DISTINCT FROM 3", "i % 3 = 1", "coalesce(nullif(i, 3), -1) = -1",
+	      "list_contains([2, 4, 40], i)", "CAST(i AS VARCHAR) = '5'", "(i = 2 OR i = 9) AND j > 3"}) {
+		INFO(predicate);
+		const auto plain = CollectSortedBigints(conn.Execute("SELECT i FROM cpp_plain_scan(20) WHERE " + predicate));
+		seen_filters.clear();
+		const auto pushed = CollectSortedBigints(conn.Execute("SELECT i FROM cpp_expr_scan(20) WHERE " + predicate));
+		// The function produces every row, so the result is the engine applying the pushed filter
+		REQUIRE(pushed == plain);
+		// The scan was offered the predicate on i as it started
+		REQUIRE_FALSE(seen_filters.empty());
+		bool on_i = false;
+		for (auto &filter : seen_filters) {
+			on_i |= filter.first == 0;
+		}
+		REQUIRE(on_i);
+		// The plan is that of a table: the engine keeps an OR above the optional filter it pushes
+		REQUIRE(CollectSortedBigints(conn.Execute("SELECT i FROM cpp_expr_native WHERE " + predicate)) == plain);
+		const bool table_keeps_filter = PlanHasFilterOperator(conn, "SELECT i FROM cpp_expr_native WHERE " + predicate);
+		REQUIRE(table_keeps_filter ==
+		        (predicate.find(" OR ") != std::string::npos || predicate.find("list_contains") != std::string::npos));
+		REQUIRE(PlanHasFilterOperator(conn, "SELECT i FROM cpp_expr_scan(20) WHERE " + predicate) ==
+		        table_keeps_filter);
+		REQUIRE(CollectSortedBigints(conn.Execute("SELECT i FROM cpp_expr_unread(20) WHERE " + predicate)) == plain);
+		REQUIRE(PlanHasFilterOperator(conn, "SELECT i FROM cpp_expr_unread(20) WHERE " + predicate));
+	}
+
+	// A predicate on two columns is not offered: it stays above the scan
+	seen_filters.clear();
+	REQUIRE(CollectSortedBigints(conn.Execute("SELECT i FROM cpp_expr_scan(20) WHERE i + 3 < j AND j < 12")) ==
+	        std::vector<int64_t> {4, 5});
+	REQUIRE(PlanHasFilterOperator(conn, "SELECT i FROM cpp_expr_scan(20) WHERE i + 3 < j"));
+	for (auto &filter : seen_filters) {
+		REQUIRE(filter.second.find("+") == std::string::npos);
+	}
+
+	// A join filter on the column still yields the rows of the join
+	REQUIRE(CollectSortedBigints(conn.Execute("SELECT i FROM cpp_expr_scan(20) JOIN (VALUES (3), (17), (30)) v(x) "
+	                                          "ON i % 20 = x")) == std::vector<int64_t> {3, 17});
+}
+
+TEST_CASE("Stable C++API: a multi-file scan takes over expression filters", "[cpp_api]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	auto &factory = conn.GetFactory();
+
+	const auto directory = std::filesystem::temp_directory_path() / "cpp_api_expression_filters";
+	std::filesystem::create_directories(directory);
+	const auto file = (directory / "a.lines").string();
+	std::ofstream(file) << "x is a long line\ny is a long line\nz is a long line\n";
+
+	for (bool expression_filters : {true, false}) {
+		const std::string suffix = expression_filters ? "_expr" : "_plain";
+		auto single = TableFunction::Create(factory);
+		single.SetName("cpp_lines" + suffix);
+		single.GetSignature().AddParameter("file", factory.CreateType(LogicalTypeId::ANY));
+		single.SetBindCallback(LinesBindFunction)
+		    .SetInitGlobalCallback(LinesInitGlobal)
+		    .SetExecCallback(LinesExec)
+		    .SetProjectionPushdown(true)
+		    .SetFilterPushdownCallback(HintPushdown)
+		    .SetExpressionFilterPushdown(expression_filters)
+		    .AddVirtualColumn(TableFunction::VirtualColumn::FILE_ROW_NUMBER);
+		conn.Register(single);
+		auto multi = MultiFileFunction::Create(factory);
+		multi.SetName("cpp_read_lines" + suffix)
+		    .SetSingleFileFunction("cpp_lines" + suffix)
+		    .SetReaderType("Lines")
+		    .SetFileExtension("lines");
+		conn.Register(multi);
+	}
+
+	const std::string predicate = " WHERE line = 'x is a long line' OR line LIKE 'z%'";
+	const auto plain = CollectStrings(
+	    conn.Execute("SELECT line FROM cpp_read_lines_plain('" + file + "')" + predicate + " ORDER BY line"));
+	REQUIRE(plain == std::vector<std::string> {"x is a long line", "z is a long line"});
+	seen_filters.clear();
+	REQUIRE(CollectStrings(conn.Execute("SELECT line FROM cpp_read_lines_expr('" + file + "')" + predicate +
+	                                    " ORDER BY line")) == plain);
+	REQUIRE_FALSE(seen_filters.empty());
+	REQUIRE_FALSE(PlanHasFilterOperator(conn, "SELECT line FROM cpp_read_lines_expr('" + file + "')" + predicate));
+	REQUIRE(PlanHasFilterOperator(conn, "SELECT line FROM cpp_read_lines_plain('" + file + "')" + predicate));
+	// The same for the virtual column, and with a filter on a column the query does not read
+	REQUIRE(CollectStrings(
+	            conn.Execute("SELECT line FROM cpp_read_lines_expr('" + file + "') WHERE file_row_number % 2 = 1")) ==
+	        std::vector<std::string> {"y is a long line"});
+	REQUIRE(CollectBigints(conn.Execute("SELECT count(*) FROM cpp_read_lines_expr('" + file +
+	                                    "') WHERE line IS NOT DISTINCT FROM 'y is a long line'")) ==
+	        std::vector<int64_t> {1});
+
+	std::filesystem::remove_all(directory);
 }

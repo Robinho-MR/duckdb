@@ -443,6 +443,38 @@ functions:
           `[[error_info_destroy]]`.
     return_type: ERROR
 
+  table_function_set_expression_filter_pushdown:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-21"]
+    description: |
+      Sets whether the scan of the table function is offered any filter expression on a single column, rather than only
+      the comparisons of a column with constants. Defaults to false.
+
+      With it, predicates such as `a = 1 OR a > 3`, `a IS NOT DISTINCT FROM 1`, `list_contains(l, 3)`, `m['k'] = 2`,
+      `coalesce(a, 0) = 1` or `CAST(s AS INTEGER) = 42` become filters of the scan as well, which the filter pushdown
+      callback is offered as the scan starts, e.g. so that a reader can rule out the parts of its input whose statistics
+      no row could match. A predicate on more than one column is not offered.
+
+      Only applies to a function that reads the filters of its scan: one with a filter pushdown callback (see
+      `[[table_function_set_filter_pushdown_callback]]`) and projection pushdown (see
+      `[[table_function_set_projection_pushdown]]`); otherwise it has no effect. The engine applies every filter it
+      offers to what the function produces, so the function may use the expressions it understands and ignore the rest.
+      It also applies to the scan of a multi-file function wrapping the function (see
+      `[[multi_file_function_set_single_file_function]]`).
+    parameters:
+      function:
+        type: table_function
+        description: The function to configure.
+      enable:
+        type: bool
+        description: Whether the scan is offered filter expressions on a single column.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
   table_function_add_virtual_column:
     lifecycle:
       - ["unstable", "v2.1.0", "2026-10-27"]
