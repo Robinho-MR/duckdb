@@ -2,7 +2,11 @@
 #include "duckdb/main/capi_v2/capi_v2_function_internal.hpp"
 
 #include "duckdb/catalog/catalog.hpp"
+#include "duckdb/catalog/catalog_entry/scalar_function_catalog_entry.hpp"
+#include "duckdb/catalog/catalog_entry/scalar_macro_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
+#include "duckdb/catalog/catalog_entry/table_function_catalog_entry.hpp"
+#include "duckdb/catalog/catalog_entry/table_macro_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/view_catalog_entry.hpp"
 #include "duckdb/catalog/entry_lookup_info.hpp"
@@ -16,7 +20,11 @@
 #include "duckdb/parser/constraints/foreign_key_constraint.hpp"
 #include "duckdb/parser/constraints/not_null_constraint.hpp"
 #include "duckdb/parser/constraints/unique_constraint.hpp"
+#include "duckdb/function/scalar_macro_function.hpp"
+#include "duckdb/function/table_macro_function.hpp"
+#include "duckdb/parser/expression/columnref_expression.hpp"
 #include "duckdb/parser/parsed_data/attach_info.hpp"
+#include "duckdb/parser/parsed_data/create_macro_info.hpp"
 #include "duckdb/function/table_function.hpp"
 #include "duckdb/parser/parsed_data/create_schema_info.hpp"
 #include "duckdb/parser/parsed_data/create_table_info.hpp"
@@ -52,6 +60,10 @@ struct CV2VCatalogDefinition {
 	duckdb_v2_vcatalog_table_drop_callback_fn table_drop_cb = nullptr;
 	duckdb_v2_vcatalog_view_create_callback_fn view_create_cb = nullptr;
 	duckdb_v2_vcatalog_view_drop_callback_fn view_drop_cb = nullptr;
+	duckdb_v2_vcatalog_function_find_callback_fn function_find_cb = nullptr;
+	duckdb_v2_vcatalog_function_list_callback_fn function_list_cb = nullptr;
+	duckdb_v2_vcatalog_macro_create_callback_fn macro_create_cb = nullptr;
+	duckdb_v2_vcatalog_function_drop_callback_fn function_drop_cb = nullptr;
 	shared_ptr<CV2UserData> user_data;
 
 	void *GetUserData() const {
@@ -98,9 +110,8 @@ public:
 		ThrowNotSupported("Creating indexes");
 	}
 
-	optional_ptr<CatalogEntry> CreateFunction(CatalogTransaction transaction, CreateFunctionInfo &info) override {
-		ThrowNotSupported("Creating functions");
-	}
+	//! Macros are created through the macro create callback; functions are handed out by the implementation
+	optional_ptr<CatalogEntry> CreateFunction(CatalogTransaction transaction, CreateFunctionInfo &info) override;
 
 	optional_ptr<CatalogEntry> CreateTable(CatalogTransaction transaction, BoundCreateTableInfo &info) override;
 
@@ -240,6 +251,107 @@ public:
 	const shared_ptr<CV2UserData> state;
 };
 
+//----------------------------------------------------------------------------------------------------------------------
+// Functions and Macros
+//----------------------------------------------------------------------------------------------------------------------
+//! A function or macro of a vcatalog schema, of the kind of its base. Built and owned by the implementation, like its
+//! schema.
+template <class BASE, class INFO>
+class CV2VCatalogFunction final : public BASE {
+public:
+	CV2VCatalogFunction(Catalog &catalog, SchemaCatalogEntry &schema, INFO &info, shared_ptr<CV2UserData> state_p)
+	    : BASE(catalog, schema, info), state(std::move(state_p)) {
+	}
+
+public:
+	const shared_ptr<CV2UserData> state;
+};
+
+using CV2VCatalogTableFunction = CV2VCatalogFunction<TableFunctionCatalogEntry, CreateTableFunctionInfo>;
+using CV2VCatalogScalarFunction = CV2VCatalogFunction<ScalarFunctionCatalogEntry, CreateScalarFunctionInfo>;
+using CV2VCatalogMacro = CV2VCatalogFunction<ScalarMacroCatalogEntry, CreateMacroInfo>;
+using CV2VCatalogTableMacro = CV2VCatalogFunction<TableMacroCatalogEntry, CreateMacroInfo>;
+
+//! The namespace a function lookup of `type` searches: scalar functions and macros, or table functions and table
+//! macros. INVALID for a type that is not a function.
+static auto FunctionNamespace(CatalogType type) -> CatalogType {
+	switch (type) {
+	case CatalogType::SCALAR_FUNCTION_ENTRY:
+	case CatalogType::AGGREGATE_FUNCTION_ENTRY:
+	case CatalogType::WINDOW_FUNCTION_ENTRY:
+	case CatalogType::MACRO_ENTRY:
+		return CatalogType::SCALAR_FUNCTION_ENTRY;
+	case CatalogType::TABLE_FUNCTION_ENTRY:
+	case CatalogType::TABLE_MACRO_ENTRY:
+		return CatalogType::TABLE_FUNCTION_ENTRY;
+	default:
+		return CatalogType::INVALID;
+	}
+}
+
+//! Whether an entry handle is a function or macro of a vcatalog schema
+static auto IsFunctionEntry(const CatalogEntry &entry) -> bool {
+	switch (entry.type) {
+	case CatalogType::SCALAR_FUNCTION_ENTRY:
+	case CatalogType::TABLE_FUNCTION_ENTRY:
+	case CatalogType::MACRO_ENTRY:
+	case CatalogType::TABLE_MACRO_ENTRY:
+		return true;
+	default:
+		return false;
+	}
+}
+
+static auto GetFunctionState(CatalogEntry &entry) -> void * {
+	switch (entry.type) {
+	case CatalogType::SCALAR_FUNCTION_ENTRY:
+		return GetState(entry.Cast<CV2VCatalogScalarFunction>().state);
+	case CatalogType::TABLE_FUNCTION_ENTRY:
+		return GetState(entry.Cast<CV2VCatalogTableFunction>().state);
+	case CatalogType::MACRO_ENTRY:
+		return GetState(entry.Cast<CV2VCatalogMacro>().state);
+	case CatalogType::TABLE_MACRO_ENTRY:
+		return GetState(entry.Cast<CV2VCatalogTableMacro>().state);
+	default:
+		throw InternalException("Unsupported entry type in GetFunctionState");
+	}
+}
+
+static auto ToEntryKind(CatalogType type) -> DUCKDB_V2_VCATALOG_ENTRY_KIND {
+	switch (type) {
+	case CatalogType::TABLE_ENTRY:
+		return DUCKDB_V2_VCATALOG_ENTRY_KIND_TABLE;
+	case CatalogType::VIEW_ENTRY:
+		return DUCKDB_V2_VCATALOG_ENTRY_KIND_VIEW;
+	case CatalogType::SCALAR_FUNCTION_ENTRY:
+		return DUCKDB_V2_VCATALOG_ENTRY_KIND_SCALAR_FUNCTION;
+	case CatalogType::TABLE_FUNCTION_ENTRY:
+		return DUCKDB_V2_VCATALOG_ENTRY_KIND_TABLE_FUNCTION;
+	case CatalogType::MACRO_ENTRY:
+		return DUCKDB_V2_VCATALOG_ENTRY_KIND_MACRO;
+	case CatalogType::TABLE_MACRO_ENTRY:
+		return DUCKDB_V2_VCATALOG_ENTRY_KIND_TABLE_MACRO;
+	default:
+		throw InternalException("Unsupported entry type in ToEntryKind");
+	}
+}
+
+//! Throws unless the entry is a function or macro built in `schema`, of the namespace `kind` when it is valid
+static void VerifyFunctionEntry(CatalogEntry &entry, const SchemaCatalogEntry &schema, CatalogType kind) {
+	if (!IsFunctionEntry(entry)) {
+		throw InvalidInputException("The entry %s is not a function or a macro.", entry.name);
+	}
+	if (&entry.ParentSchema() != &schema) {
+		throw InvalidInputException("The function %s was built in a different schema.", entry.name);
+	}
+	if (kind != CatalogType::INVALID && FunctionNamespace(entry.type) != kind) {
+		throw InvalidInputException(kind == CatalogType::TABLE_FUNCTION_ENTRY
+		                                ? "The entry %s is not a table function or a table macro."
+		                                : "The entry %s is not a scalar function or a macro.",
+		                            entry.name);
+	}
+}
+
 //! Tables and views are told apart by their catalog type
 static auto Convert(duckdb_v2_vcatalog_entry_handle entry) -> CatalogEntry * {
 	return reinterpret_cast<CatalogEntry *>(entry);
@@ -261,12 +373,18 @@ static auto GetTable(CatalogEntry &entry) -> CV2VCatalogTable & {
 }
 
 static auto GetEntryState(CatalogEntry &entry) -> void * {
+	if (IsFunctionEntry(entry)) {
+		return GetFunctionState(entry);
+	}
 	return IsTableEntry(entry) ? GetState(entry.Cast<CV2VCatalogTable>().state)
 	                           : GetState(entry.Cast<CV2VCatalogView>().state);
 }
 
-//! Throws unless the entry was built in `schema`
+//! Throws unless the entry is a table or a view built in `schema`
 static void VerifyEntry(CatalogEntry &entry, const CV2VCatalogSchema &schema) {
+	if (IsFunctionEntry(entry)) {
+		throw InvalidInputException("The entry %s is not a table or a view.", entry.name);
+	}
 	if (IsTableEntry(entry)) {
 		entry.Cast<CV2VCatalogTable>().VerifyParent(schema);
 	} else {
@@ -314,6 +432,15 @@ public:
 	optional_ptr<CatalogEntry> CreateView(CatalogTransaction transaction, CV2VCatalogSchema &schema,
 	                                      CreateViewInfo &info);
 	void DropTableOrView(ClientContext &context, CV2VCatalogSchema &schema, DropInfo &info);
+
+	//! Resolves a function or macro of the namespace `kind` (SCALAR_FUNCTION_ENTRY or TABLE_FUNCTION_ENTRY)
+	optional_ptr<CatalogEntry> ResolveFunction(CatalogTransaction transaction, CV2VCatalogSchema &schema,
+	                                           const string &name, CatalogType kind);
+	void ListFunctions(ClientContext &context, CV2VCatalogSchema &schema, CatalogType kind,
+	                   const std::function<void(CatalogEntry &)> &callback);
+	optional_ptr<CatalogEntry> CreateMacro(CatalogTransaction transaction, CV2VCatalogSchema &schema,
+	                                       CreateMacroInfo &info);
+	void DropFunction(ClientContext &context, CV2VCatalogSchema &schema, DropInfo &info);
 
 	PhysicalOperator &PlanCreateTableAs(ClientContext &context, PhysicalPlanGenerator &planner, LogicalCreateTable &op,
 	                                    PhysicalOperator &plan) override {
@@ -611,6 +738,87 @@ static auto Convert(duckdb_v2_vcatalog_table_builder_handle builder) -> CV2VCata
 }
 static auto Convert(CV2VCatalogTableBuilder *builder) -> duckdb_v2_vcatalog_table_builder_handle {
 	return reinterpret_cast<duckdb_v2_vcatalog_table_builder_handle>(builder);
+}
+
+//! Builds functions and macros of a vcatalog schema.
+class CV2VCatalogFunctionBuilder {
+public:
+	CV2VCatalogFunctionBuilder(CV2VCatalogSchema &schema, unique_ptr<CreateFunctionInfo> info_p)
+	    : schema(schema), info(std::move(info_p)) {
+		if (info->GetFunctionName().GetIdentifierName().empty()) {
+			throw InvalidInputException("A function of a schema needs a name.");
+		}
+		// Whatever the function or statement says, the entry is one of this schema
+		info->SetQualifiedName(schema.GetQualifiedName(info->GetFunctionName()));
+		info->temporary = false;
+		info->internal = false;
+	}
+
+	//! Takes the name and the overloads of the macro from a CREATE MACRO statement.
+	static unique_ptr<CV2VCatalogFunctionBuilder> FromSQL(CV2VCatalogSchema &schema, const string &sql) {
+		// A builder has no connection to parse for, so syntax added by extensions is not available
+		auto parser = Parser::GetBuiltinParser();
+		parser.ParseQuery(sql);
+		if (parser.statements.size() != 1 || parser.statements[0]->type != StatementType::CREATE_STATEMENT) {
+			throw InvalidInputException("The SQL of a macro must be a single CREATE MACRO statement.");
+		}
+		auto &create = parser.statements[0]->Cast<CreateStatement>().info;
+		if (create->type != CatalogType::MACRO_ENTRY && create->type != CatalogType::TABLE_MACRO_ENTRY) {
+			throw InvalidInputException("The SQL of a macro must be a single CREATE MACRO statement.");
+		}
+		auto &macro_info = create->Cast<CreateMacroInfo>();
+		// Nothing binds the macro, so its parameter types are resolved here: only built-in types are known
+		for (auto &macro : macro_info.macros) {
+			for (idx_t i = 0; i < macro->types.size(); i++) {
+				auto &type = macro->types[i];
+				if (!type.IsUnbound()) {
+					continue;
+				}
+				auto bound = UnboundType::TryDefaultBind(type);
+				if (bound.IsUnbound() || bound.id() == LogicalTypeId::INVALID) {
+					throw InvalidInputException("The type of parameter %s of macro %s is not a built-in type.",
+					                            macro->parameters[i]->ToString(),
+					                            macro_info.GetFunctionName().GetIdentifierName());
+				}
+				type = std::move(bound);
+			}
+		}
+		return make_uniq<CV2VCatalogFunctionBuilder>(
+		    schema, unique_ptr_cast<CreateInfo, CreateFunctionInfo>(std::move(create)));
+	}
+
+	//! Takes the entry over from the builder, which is destroyed afterwards
+	unique_ptr<CatalogEntry> Build() {
+		auto &catalog = schema.ParentCatalog();
+		switch (info->type) {
+		case CatalogType::TABLE_FUNCTION_ENTRY:
+			return make_uniq<CV2VCatalogTableFunction>(catalog, schema, info->Cast<CreateTableFunctionInfo>(),
+			                                           std::move(state));
+		case CatalogType::SCALAR_FUNCTION_ENTRY:
+			return make_uniq<CV2VCatalogScalarFunction>(catalog, schema, info->Cast<CreateScalarFunctionInfo>(),
+			                                            std::move(state));
+		case CatalogType::MACRO_ENTRY:
+			return make_uniq<CV2VCatalogMacro>(catalog, schema, info->Cast<CreateMacroInfo>(), std::move(state));
+		case CatalogType::TABLE_MACRO_ENTRY:
+			return make_uniq<CV2VCatalogTableMacro>(catalog, schema, info->Cast<CreateMacroInfo>(), std::move(state));
+		default:
+			throw InternalException("Unsupported function type in CV2VCatalogFunctionBuilder");
+		}
+	}
+
+public:
+	shared_ptr<CV2UserData> state;
+
+private:
+	CV2VCatalogSchema &schema;
+	unique_ptr<CreateFunctionInfo> info;
+};
+
+static auto Convert(duckdb_v2_vcatalog_function_builder_handle builder) -> CV2VCatalogFunctionBuilder * {
+	return reinterpret_cast<CV2VCatalogFunctionBuilder *>(builder);
+}
+static auto Convert(CV2VCatalogFunctionBuilder *builder) -> duckdb_v2_vcatalog_function_builder_handle {
+	return reinterpret_cast<duckdb_v2_vcatalog_function_builder_handle>(builder);
 }
 
 //! Builds views of a vcatalog schema, which share its state.
@@ -953,20 +1161,116 @@ static bool IsTableOrView(CatalogType type) {
 	return type == CatalogType::TABLE_ENTRY || type == CatalogType::VIEW_ENTRY;
 }
 
-optional_ptr<CatalogEntry> CV2VCatalogSchema::LookupEntry(CatalogTransaction transaction,
-                                                          const EntryLookupInfo &lookup_info) {
-	if (!IsTableOrView(lookup_info.GetCatalogType())) {
+//! Backs the function find info handle.
+class CV2VCatalogFunctionFindInfo {
+public:
+	CV2VCatalogFunctionFindInfo(CV2VCatalogTransaction &transaction, CV2VCatalogSchema &schema, const string &name,
+	                            CatalogType kind)
+	    : transaction(transaction), schema(schema), name(name), kind(kind) {
+	}
+
+	CV2VCatalogTransaction &transaction;
+	CV2VCatalogSchema &schema;
+	const string &name;
+	//! The namespace searched: SCALAR_FUNCTION_ENTRY or TABLE_FUNCTION_ENTRY
+	const CatalogType kind;
+	optional_ptr<CatalogEntry> result;
+};
+
+static auto Convert(duckdb_v2_vcatalog_function_find_info_handle info) -> CV2VCatalogFunctionFindInfo * {
+	return reinterpret_cast<CV2VCatalogFunctionFindInfo *>(info);
+}
+static auto Convert(CV2VCatalogFunctionFindInfo *info) -> duckdb_v2_vcatalog_function_find_info_handle {
+	return reinterpret_cast<duckdb_v2_vcatalog_function_find_info_handle>(info);
+}
+
+//! Backs the function list info handle.
+class CV2VCatalogFunctionListInfo {
+public:
+	CV2VCatalogFunctionListInfo(CV2VCatalogTransaction &transaction, CV2VCatalogSchema &schema, CatalogType kind)
+	    : transaction(transaction), schema(schema), kind(kind) {
+	}
+
+	void AddEntry(CatalogEntry &entry) {
+		if (added.insert(entry).second) {
+			entries.push_back(entry);
+		}
+	}
+
+	CV2VCatalogTransaction &transaction;
+	CV2VCatalogSchema &schema;
+	//! The namespace listed: SCALAR_FUNCTION_ENTRY or TABLE_FUNCTION_ENTRY
+	const CatalogType kind;
+	vector<reference<CatalogEntry>> entries;
+
+private:
+	reference_set_t<CatalogEntry> added;
+};
+
+static auto Convert(duckdb_v2_vcatalog_function_list_info_handle info) -> CV2VCatalogFunctionListInfo * {
+	return reinterpret_cast<CV2VCatalogFunctionListInfo *>(info);
+}
+static auto Convert(CV2VCatalogFunctionListInfo *info) -> duckdb_v2_vcatalog_function_list_info_handle {
+	return reinterpret_cast<duckdb_v2_vcatalog_function_list_info_handle>(info);
+}
+
+optional_ptr<CatalogEntry> CV2VirtualCatalog::ResolveFunction(CatalogTransaction transaction, CV2VCatalogSchema &schema,
+                                                              const string &name, CatalogType kind) {
+	auto find_cb = definition.function_find_cb;
+	if (!find_cb) {
 		return nullptr;
 	}
-	return ParentCatalog().Cast<CV2VirtualCatalog>().ResolveTable(transaction, *this, lookup_info.GetEntryName());
+	CV2VCatalogFunctionFindInfo info(GetTransaction(transaction), schema, name, kind);
+	InvokeCatalogCallback(
+	    transaction.GetContext(), [&](duckdb_v2_context_handle context, duckdb_v2_error_info_handle *err) {
+		    find_cb(Convert(&info), Convert(this), Convert(&info.transaction), Convert(&schema), context, err);
+	    });
+	return info.result.get();
+}
+
+void CV2VirtualCatalog::ListFunctions(ClientContext &context, CV2VCatalogSchema &schema, CatalogType kind,
+                                      const std::function<void(CatalogEntry &)> &callback) {
+	auto list_cb = definition.function_list_cb;
+	if (!list_cb) {
+		return;
+	}
+	CV2VCatalogFunctionListInfo info(Transaction::Get(context, *this).Cast<CV2VCatalogTransaction>(), schema, kind);
+	InvokeCatalogCallback(context, [&](duckdb_v2_context_handle callback_context, duckdb_v2_error_info_handle *err) {
+		list_cb(Convert(&info), Convert(this), Convert(&info.transaction), Convert(&schema), callback_context, err);
+	});
+	for (auto &entry : info.entries) {
+		if (FunctionNamespace(entry.get().type) == kind) {
+			callback(entry.get());
+		}
+	}
+}
+
+optional_ptr<CatalogEntry> CV2VCatalogSchema::LookupEntry(CatalogTransaction transaction,
+                                                          const EntryLookupInfo &lookup_info) {
+	auto &catalog = ParentCatalog().Cast<CV2VirtualCatalog>();
+	auto type = lookup_info.GetCatalogType();
+	if (IsTableOrView(type)) {
+		return catalog.ResolveTable(transaction, *this, lookup_info.GetEntryName());
+	}
+	auto kind = FunctionNamespace(type);
+	if (kind != CatalogType::INVALID) {
+		return catalog.ResolveFunction(transaction, *this, lookup_info.GetEntryName(), kind);
+	}
+	return nullptr;
 }
 
 void CV2VCatalogSchema::Scan(ClientContext &context, CatalogType type,
                              const std::function<void(CatalogEntry &)> &callback) {
-	if (!IsTableOrView(type)) {
+	auto &catalog = ParentCatalog().Cast<CV2VirtualCatalog>();
+	if (IsTableOrView(type)) {
+		catalog.ListTables(context, *this, type, callback);
 		return;
 	}
-	ParentCatalog().Cast<CV2VirtualCatalog>().ListTables(context, *this, type, callback);
+	// As in DuckDB's own schemas, a function type lists its whole namespace, and the caller picks the entries
+	auto kind = FunctionNamespace(type);
+	if (kind != CatalogType::INVALID) {
+		catalog.ListFunctions(context, *this, kind, callback);
+	}
 }
 
 //----------------------------------------------------------------------------------------------------------------------
@@ -1102,6 +1406,73 @@ static auto Convert(CV2VCatalogEntryDropInfo *info) -> duckdb_v2_vcatalog_entry_
 	return reinterpret_cast<duckdb_v2_vcatalog_entry_drop_info_handle>(info);
 }
 
+//! Backs the macro create info handle: the definition of each overload, as SQL.
+class CV2VCatalogMacroCreateInfo {
+public:
+	struct Parameter {
+		string name;
+		//! UNKNOWN for a parameter declared without a type
+		LogicalType type;
+		optional<string> default_sql;
+	};
+	struct Overload {
+		string body;
+		vector<Parameter> parameters;
+	};
+
+	CV2VCatalogMacroCreateInfo(CV2VCatalogSchema &schema, const CreateMacroInfo &info)
+	    : schema(schema), kind(info.type) {
+		for (auto &macro : info.macros) {
+			Overload overload;
+			if (macro->type == MacroType::SCALAR_MACRO) {
+				overload.body = macro->Cast<ScalarMacroFunction>().expression->ToString();
+			} else {
+				overload.body = macro->Cast<TableMacroFunction>().query_node->ToString();
+			}
+			for (idx_t i = 0; i < macro->parameters.size(); i++) {
+				Parameter parameter;
+				auto &name = macro->parameters[i]->Cast<ColumnRefExpression>().GetColumnName();
+				parameter.name = name.GetIdentifierName();
+				parameter.type = i < macro->types.size() ? macro->types[i] : LogicalType::UNKNOWN;
+				auto entry = macro->default_parameters.find(name);
+				if (entry != macro->default_parameters.end()) {
+					parameter.default_sql = entry->second->ToString();
+				}
+				overload.parameters.push_back(std::move(parameter));
+			}
+			overloads.push_back(std::move(overload));
+		}
+	}
+
+	const Overload &GetOverload(idx_t index) const {
+		if (index >= overloads.size()) {
+			throw InvalidInputException("Overload index out of bounds.");
+		}
+		return overloads[index];
+	}
+
+	const Parameter &GetParameter(idx_t overload, idx_t index) const {
+		auto &parameters = GetOverload(overload).parameters;
+		if (index >= parameters.size()) {
+			throw InvalidInputException("Parameter index out of bounds.");
+		}
+		return parameters[index];
+	}
+
+	CV2VCatalogSchema &schema;
+	//! MACRO_ENTRY or TABLE_MACRO_ENTRY
+	const CatalogType kind;
+	vector<Overload> overloads;
+	optional_ptr<CatalogEntry> result;
+};
+
+static auto Convert(duckdb_v2_vcatalog_macro_create_info_handle info) -> CV2VCatalogMacroCreateInfo * {
+	return reinterpret_cast<CV2VCatalogMacroCreateInfo *>(info);
+}
+static auto Convert(CV2VCatalogMacroCreateInfo *info) -> duckdb_v2_vcatalog_macro_create_info_handle {
+	return reinterpret_cast<duckdb_v2_vcatalog_macro_create_info_handle>(info);
+}
+
 void CV2VirtualCatalog::DropEntry(CatalogTransaction transaction, CatalogEntry &entry, bool cascade) {
 	CV2VCatalogEntryDropInfo info(GetTransaction(transaction), cascade);
 	auto check = [&](auto drop_cb, const char *what) {
@@ -1130,6 +1501,18 @@ void CV2VirtualCatalog::DropEntry(CatalogTransaction transaction, CatalogEntry &
 		auto is_table = IsTableEntry(entry);
 		auto drop_cb = is_table ? definition.table_drop_cb : definition.view_drop_cb;
 		check(drop_cb, is_table ? "tables" : "views");
+		InvokeCatalogCallback(
+		    transaction.GetContext(), [&](duckdb_v2_context_handle context, duckdb_v2_error_info_handle *err) {
+			    drop_cb(Convert(&info), Convert(this), Convert(&vcatalog_transaction), Convert(&entry), context, err);
+		    });
+		break;
+	}
+	case CatalogType::SCALAR_FUNCTION_ENTRY:
+	case CatalogType::TABLE_FUNCTION_ENTRY:
+	case CatalogType::MACRO_ENTRY:
+	case CatalogType::TABLE_MACRO_ENTRY: {
+		auto drop_cb = definition.function_drop_cb;
+		check(drop_cb, "functions");
 		InvokeCatalogCallback(
 		    transaction.GetContext(), [&](duckdb_v2_context_handle context, duckdb_v2_error_info_handle *err) {
 			    drop_cb(Convert(&info), Convert(this), Convert(&vcatalog_transaction), Convert(&entry), context, err);
@@ -1267,6 +1650,54 @@ void CV2VirtualCatalog::DropTableOrView(ClientContext &context, CV2VCatalogSchem
 	DropEntry(transaction, *entry, info.cascade);
 }
 
+optional_ptr<CatalogEntry> CV2VirtualCatalog::CreateMacro(CatalogTransaction transaction, CV2VCatalogSchema &schema,
+                                                          CreateMacroInfo &info) {
+	auto create_cb = definition.macro_create_cb;
+	if (!create_cb) {
+		throw NotImplementedException("Creating macros is not supported in %s databases", definition.name);
+	}
+	auto &name = info.GetFunctionName();
+	auto existing = ResolveFunction(transaction, schema, name.GetIdentifierName(), FunctionNamespace(info.type));
+	if (existing && !ReplaceExisting(transaction, *existing, info.type, info.on_conflict)) {
+		return nullptr;
+	}
+	CV2VCatalogEntryCreateInfo create_info(GetTransaction(transaction), name);
+	CV2VCatalogMacroCreateInfo macro_info(schema, info);
+	InvokeCatalogCallback(transaction.GetContext(),
+	                      [&](duckdb_v2_context_handle context, duckdb_v2_error_info_handle *err) {
+		                      create_cb(Convert(&create_info), Convert(&macro_info), Convert(this),
+		                                Convert(&create_info.transaction), Convert(&schema), context, err);
+	                      });
+	if (!macro_info.result) {
+		throw InvalidInputException("The macro create callback did not report the macro %s.", name);
+	}
+	return macro_info.result.get();
+}
+
+void CV2VirtualCatalog::DropFunction(ClientContext &context, CV2VCatalogSchema &schema, DropInfo &info) {
+	auto transaction = GetCatalogTransaction(context);
+	auto &name = info.GetQualifiedName().Name();
+	auto entry = ResolveFunction(transaction, schema, name.GetIdentifierName(), FunctionNamespace(info.type));
+	if (!entry) {
+		if (info.if_not_found == OnEntryNotFound::RETURN_NULL) {
+			return;
+		}
+		throw CatalogException::MissingEntry(info.type, name, string());
+	}
+	if (entry->type != info.type) {
+		throw CatalogException("Existing object %s is of type %s, trying to drop type %s", name,
+		                       CatalogTypeToString(entry->type), CatalogTypeToString(info.type));
+	}
+	DropEntry(transaction, *entry, info.cascade);
+}
+
+optional_ptr<CatalogEntry> CV2VCatalogSchema::CreateFunction(CatalogTransaction transaction, CreateFunctionInfo &info) {
+	if (info.type != CatalogType::MACRO_ENTRY && info.type != CatalogType::TABLE_MACRO_ENTRY) {
+		ThrowNotSupported("Creating functions");
+	}
+	return ParentCatalog().Cast<CV2VirtualCatalog>().CreateMacro(transaction, *this, info.Cast<CreateMacroInfo>());
+}
+
 optional_ptr<CatalogEntry> CV2VCatalogSchema::CreateTable(CatalogTransaction transaction, BoundCreateTableInfo &info) {
 	return ParentCatalog().Cast<CV2VirtualCatalog>().CreateTable(transaction, *this, info.Base());
 }
@@ -1276,8 +1707,12 @@ optional_ptr<CatalogEntry> CV2VCatalogSchema::CreateView(CatalogTransaction tran
 }
 
 void CV2VCatalogSchema::DropEntry(ClientContext &context, DropInfo &info) {
+	if (FunctionNamespace(info.type) != CatalogType::INVALID) {
+		ParentCatalog().Cast<CV2VirtualCatalog>().DropFunction(context, *this, info);
+		return;
+	}
 	if (!IsTableOrView(info.type)) {
-		ThrowNotSupported("Dropping entries other than tables and views");
+		ThrowNotSupported("Dropping entries other than tables, views, functions and macros");
 	}
 	ParentCatalog().Cast<CV2VirtualCatalog>().DropTableOrView(context, *this, info);
 }
@@ -2031,10 +2466,7 @@ DUCKDB_V2_ERROR duckdb_v2_vcatalog_entry_get_kind(duckdb_v2_vcatalog_entry_handl
                                                   duckdb_v2_error_info_handle *err) {
 	DUCKDB_CHECK_ARG(entry);
 	DUCKDB_CHECK_ARG(kind);
-	return WithErrorHandler(err, [&]() {
-		*kind =
-		    IsTableEntry(*Convert(entry)) ? DUCKDB_V2_VCATALOG_ENTRY_KIND_TABLE : DUCKDB_V2_VCATALOG_ENTRY_KIND_VIEW;
-	});
+	return WithErrorHandler(err, [&]() { *kind = ToEntryKind(Convert(entry)->type); });
 }
 
 DUCKDB_V2_ERROR duckdb_v2_vcatalog_entry_get_name(duckdb_v2_vcatalog_entry_handle entry, const char **name,
@@ -2479,4 +2911,255 @@ DUCKDB_V2_ERROR duckdb_v2_extension_register_vcatalog(duckdb_v2_extension_handle
 	DUCKDB_CHECK_ARG(vcatalog);
 	return WithErrorHandler(
 	    err, [&]() { Convert(vcatalog)->Register(GetExtensionLoader(extension).GetDatabaseInstance()); });
+}
+
+//----------------------------------------------------------------------------------------------------------------------
+// Functions and Macros
+//----------------------------------------------------------------------------------------------------------------------
+DUCKDB_V2_ERROR duckdb_v2_vcatalog_set_function_find_callback(duckdb_v2_vcatalog_handle vcatalog,
+                                                              duckdb_v2_vcatalog_function_find_callback_fn callback,
+                                                              duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(vcatalog);
+	return WithErrorHandler(err, [&]() { Convert(vcatalog)->definition.function_find_cb = callback; });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_vcatalog_set_function_list_callback(duckdb_v2_vcatalog_handle vcatalog,
+                                                              duckdb_v2_vcatalog_function_list_callback_fn callback,
+                                                              duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(vcatalog);
+	return WithErrorHandler(err, [&]() { Convert(vcatalog)->definition.function_list_cb = callback; });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_vcatalog_set_macro_create_callback(duckdb_v2_vcatalog_handle vcatalog,
+                                                             duckdb_v2_vcatalog_macro_create_callback_fn callback,
+                                                             duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(vcatalog);
+	return WithErrorHandler(err, [&]() { Convert(vcatalog)->definition.macro_create_cb = callback; });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_vcatalog_set_function_drop_callback(duckdb_v2_vcatalog_handle vcatalog,
+                                                              duckdb_v2_vcatalog_function_drop_callback_fn callback,
+                                                              duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(vcatalog);
+	return WithErrorHandler(err, [&]() { Convert(vcatalog)->definition.function_drop_cb = callback; });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_vcatalog_function_builder_create_from_table_function(
+    duckdb_v2_vcatalog_schema_handle schema, duckdb_v2_table_function_handle function,
+    duckdb_v2_vcatalog_function_builder_handle *builder, duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(schema);
+	DUCKDB_CHECK_ARG(function);
+	DUCKDB_CHECK_ARG(builder);
+	*builder = nullptr;
+	return WithErrorHandler(err, [&]() {
+		auto &target = *Convert(schema);
+		auto info = CV2BuildTableFunctionInfo(function, target.ParentCatalog().GetDatabase());
+		auto result = duckdb::make_uniq<CV2VCatalogFunctionBuilder>(target, std::move(info));
+		*builder = Convert(result.release());
+	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_vcatalog_function_builder_create_from_scalar_function(
+    duckdb_v2_vcatalog_schema_handle schema, duckdb_v2_scalar_function_handle function,
+    duckdb_v2_vcatalog_function_builder_handle *builder, duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(schema);
+	DUCKDB_CHECK_ARG(function);
+	DUCKDB_CHECK_ARG(builder);
+	*builder = nullptr;
+	return WithErrorHandler(err, [&]() {
+		auto &target = *Convert(schema);
+		auto info = CV2BuildScalarFunctionInfo(function, target.ParentCatalog().GetDatabase());
+		auto result = duckdb::make_uniq<CV2VCatalogFunctionBuilder>(target, std::move(info));
+		*builder = Convert(result.release());
+	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_vcatalog_function_builder_create_from_sql(duckdb_v2_vcatalog_schema_handle schema,
+                                                                    const char *sql, idx_t sql_length,
+                                                                    duckdb_v2_vcatalog_function_builder_handle *builder,
+                                                                    duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(schema);
+	DUCKDB_CHECK_STR_ARG(sql, sql_length);
+	DUCKDB_CHECK_ARG(builder);
+	*builder = nullptr;
+	return WithErrorHandler(err, [&]() {
+		auto result = CV2VCatalogFunctionBuilder::FromSQL(*Convert(schema), duckdb::string(Convert(sql, sql_length)));
+		*builder = Convert(result.release());
+	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_vcatalog_function_builder_destroy(duckdb_v2_vcatalog_function_builder_handle *builder) {
+	return WithErrorHandler(nullptr, [&]() {
+		if (!builder) {
+			return;
+		}
+		if (*builder) {
+			delete Convert(*builder);
+			*builder = nullptr;
+		}
+	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_vcatalog_function_builder_set_state(duckdb_v2_vcatalog_function_builder_handle builder,
+                                                              duckdb_v2_opaque *data,
+                                                              duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(builder);
+	DUCKDB_CHECK_ARG(data);
+	return WithErrorHandler(err, [&]() {
+		Convert(builder)->state = duckdb::make_shared_ptr<CV2UserData>(data->ptr, data->destroy, data->equals);
+	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_vcatalog_function_builder_build(duckdb_v2_vcatalog_function_builder_handle *builder,
+                                                          duckdb_v2_vcatalog_entry_handle *entry,
+                                                          duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(builder);
+	DUCKDB_CHECK_ARG(*builder);
+	DUCKDB_CHECK_ARG(entry);
+	*entry = nullptr;
+	// Consumed whatever the outcome
+	duckdb::unique_ptr<CV2VCatalogFunctionBuilder> owned(Convert(*builder));
+	*builder = nullptr;
+	return WithErrorHandler(err, [&]() { *entry = Convert(owned->Build().release()); });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_vcatalog_function_find_get_name(duckdb_v2_vcatalog_function_find_info_handle info,
+                                                          const char **name, idx_t *name_length,
+                                                          duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(name);
+	DUCKDB_CHECK_ARG(name_length);
+	return WithErrorHandler(err, [&]() { SetStringOut(name, name_length, Convert(info)->name); });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_vcatalog_function_find_get_kind(duckdb_v2_vcatalog_function_find_info_handle info,
+                                                          DUCKDB_V2_VCATALOG_ENTRY_KIND *kind,
+                                                          duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(kind);
+	return WithErrorHandler(err, [&]() { *kind = ToEntryKind(Convert(info)->kind); });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_vcatalog_function_find_set_entry(duckdb_v2_vcatalog_function_find_info_handle info,
+                                                           duckdb_v2_vcatalog_entry_handle entry,
+                                                           duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(entry);
+	return WithErrorHandler(err, [&]() {
+		auto &request = *Convert(info);
+		VerifyFunctionEntry(*Convert(entry), request.schema, request.kind);
+		request.result = Convert(entry);
+	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_vcatalog_function_list_get_kind(duckdb_v2_vcatalog_function_list_info_handle info,
+                                                          DUCKDB_V2_VCATALOG_ENTRY_KIND *kind,
+                                                          duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(kind);
+	return WithErrorHandler(err, [&]() { *kind = ToEntryKind(Convert(info)->kind); });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_vcatalog_function_list_add_entry(duckdb_v2_vcatalog_function_list_info_handle info,
+                                                           duckdb_v2_vcatalog_entry_handle entry,
+                                                           duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(entry);
+	return WithErrorHandler(err, [&]() {
+		auto &listing = *Convert(info);
+		VerifyFunctionEntry(*Convert(entry), listing.schema, duckdb::CatalogType::INVALID);
+		listing.AddEntry(*Convert(entry));
+	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_vcatalog_macro_create_get_kind(duckdb_v2_vcatalog_macro_create_info_handle info,
+                                                         DUCKDB_V2_VCATALOG_ENTRY_KIND *kind,
+                                                         duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(kind);
+	return WithErrorHandler(err, [&]() { *kind = ToEntryKind(Convert(info)->kind); });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_vcatalog_macro_create_get_overload_count(duckdb_v2_vcatalog_macro_create_info_handle info,
+                                                                   idx_t *count, duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(count);
+	return WithErrorHandler(err, [&]() { *count = Convert(info)->overloads.size(); });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_vcatalog_macro_create_get_body(duckdb_v2_vcatalog_macro_create_info_handle info,
+                                                         idx_t overload, const char **sql, idx_t *sql_length,
+                                                         duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(sql);
+	DUCKDB_CHECK_ARG(sql_length);
+	return WithErrorHandler(err, [&]() { SetStringOut(sql, sql_length, Convert(info)->GetOverload(overload).body); });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_vcatalog_macro_create_get_parameter_count(duckdb_v2_vcatalog_macro_create_info_handle info,
+                                                                    idx_t overload, idx_t *count,
+                                                                    duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(count);
+	return WithErrorHandler(err, [&]() { *count = Convert(info)->GetOverload(overload).parameters.size(); });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_vcatalog_macro_create_get_parameter_name(duckdb_v2_vcatalog_macro_create_info_handle info,
+                                                                   idx_t overload, idx_t index, const char **name,
+                                                                   idx_t *name_length,
+                                                                   duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(name);
+	DUCKDB_CHECK_ARG(name_length);
+	return WithErrorHandler(
+	    err, [&]() { SetStringOut(name, name_length, Convert(info)->GetParameter(overload, index).name); });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_vcatalog_macro_create_get_parameter_type(duckdb_v2_vcatalog_macro_create_info_handle info,
+                                                                   idx_t overload, idx_t index,
+                                                                   duckdb_v2_logical_type_handle *type,
+                                                                   duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(type);
+	*type = nullptr;
+	return WithErrorHandler(err, [&]() {
+		auto &parameter_type = Convert(info)->GetParameter(overload, index).type;
+		if (parameter_type.id() != duckdb::LogicalTypeId::UNKNOWN) {
+			*type = Convert(parameter_type);
+		}
+	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_vcatalog_macro_create_get_parameter_default(duckdb_v2_vcatalog_macro_create_info_handle info,
+                                                                      idx_t overload, idx_t index, const char **sql,
+                                                                      idx_t *sql_length, bool *present,
+                                                                      duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(sql);
+	DUCKDB_CHECK_ARG(sql_length);
+	DUCKDB_CHECK_ARG(present);
+	return WithErrorHandler(err, [&]() {
+		auto &parameter = Convert(info)->GetParameter(overload, index);
+		*present = parameter.default_sql.has_value();
+		if (*present) {
+			SetStringOut(sql, sql_length, *parameter.default_sql);
+		}
+	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_vcatalog_macro_create_set_entry(duckdb_v2_vcatalog_macro_create_info_handle info,
+                                                          duckdb_v2_vcatalog_entry_handle entry,
+                                                          duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(entry);
+	return WithErrorHandler(err, [&]() {
+		auto &request = *Convert(info);
+		VerifyFunctionEntry(*Convert(entry), request.schema, duckdb::CatalogType::INVALID);
+		if (Convert(entry)->type != request.kind) {
+			throw duckdb::InvalidInputException("The entry %s is not a %s.", Convert(entry)->name,
+			                                    request.kind == duckdb::CatalogType::MACRO_ENTRY ? "macro"
+			                                                                                     : "table macro");
+		}
+		request.result = Convert(entry);
+	});
 }

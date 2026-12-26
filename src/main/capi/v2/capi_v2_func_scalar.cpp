@@ -612,6 +612,14 @@ ScalarFunction BuildScalarFunctionForCast(duckdb_v2_scalar_function_handle funct
 	return Convert(function)->BuildForCast(target);
 }
 
+auto CV2BuildScalarFunctionInfo(duckdb_v2_scalar_function_handle function, DatabaseInstance &target)
+    -> unique_ptr<CreateScalarFunctionInfo> {
+	auto &self = *Convert(function);
+	auto info = make_uniq<CreateScalarFunctionInfo>(self.Build(target));
+	self.docs.AddTo(self.signature, *info);
+	return info;
+}
+
 } // namespace duckdb::capiv2
 
 //----------------------------------------------------------------------------------------------------------------------

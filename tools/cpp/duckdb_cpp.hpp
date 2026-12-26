@@ -116,6 +116,7 @@ class MacroFunction;
 class ReplacementScan;
 class VirtualCatalog;
 class VirtualScanFunction;
+class VirtualFunctionEntry;
 class QualifiedName;
 class TableDescription;
 class ColumnDescription;
@@ -4213,6 +4214,7 @@ class ScalarFunction final : public detail::Handle<ScalarFunction> {
 	friend class Connection;
 	friend class CastFunction;
 	friend class Extension;
+	friend class VirtualFunctionEntry;
 
 public:
 	class ResolveTypesInput;
@@ -5158,6 +5160,7 @@ class TableFunction final : public detail::Handle<TableFunction> {
 	friend class Connection;
 	friend class Extension;
 	friend class VirtualScanFunction;
+	friend class VirtualFunctionEntry;
 
 public:
 	class BindInput;
@@ -8660,6 +8663,7 @@ class VirtualCatalogEntry;
 class VirtualSchemaEntry;
 class VirtualTableEntry;
 class VirtualViewEntry;
+class VirtualFunctionEntry;
 class VirtualScanFunction;
 class VirtualCatalog;
 
@@ -8966,6 +8970,7 @@ class VirtualCatalogEntry : public detail::VirtualCatalogObject {
 	friend class VirtualSchemaEntry;
 	friend class VirtualTableEntry;
 	friend class VirtualViewEntry;
+	friend class VirtualFunctionEntry;
 
 public:
 	~VirtualCatalogEntry() override;
@@ -8974,7 +8979,7 @@ public:
 	auto GetName() const -> std::string_view;
 
 private:
-	enum class Kind : uint8_t { SCHEMA, TABLE, VIEW };
+	enum class Kind : uint8_t { SCHEMA, TABLE, VIEW, FUNCTION };
 
 	explicit VirtualCatalogEntry(Kind kind) : kind(kind), entry(nullptr) {
 	}
@@ -8995,6 +9000,10 @@ public:
 	class ViewCreateInput;
 	class TableDropInput;
 	class ViewDropInput;
+	class FunctionFindInput;
+	class FunctionListInput;
+	class MacroCreateInput;
+	class FunctionDropInput;
 
 	/// The database the schema belongs to.
 	auto GetDatabase() const -> VirtualDatabase & {
@@ -9020,6 +9029,23 @@ public:
 	virtual auto DropTable(VirtualTableEntry &table, TableDropInput &input) -> void;
 	/// Drops a view `FindTable` found: see `DropTable`.
 	virtual auto DropView(VirtualViewEntry &view, ViewDropInput &input) -> void;
+
+	/// The function or macro of the given name in the namespace `FunctionFindInput::GetKind` names, or null when the
+	/// schema has none. Called for every unqualified function name of a statement while the schema is on the search
+	/// path, e.g. for `sum`, so keep it fast. Finds nothing unless overridden.
+	/// @return A `VirtualFunctionEntry` of this schema, of the namespace searched.
+	virtual auto FindFunction(FunctionFindInput &input) -> VirtualFunctionEntry *;
+	/// Adds every function and macro of the namespace `FunctionListInput::GetKind` names to the input, e.g. for
+	/// `duckdb_functions()`. Lists nothing unless overridden.
+	virtual auto ListFunctions(FunctionListInput &input) -> void;
+	/// Creates the macro `CREATE MACRO` asks for and returns it, typically built from `MacroCreateInput::ToSQL`. Only
+	/// called for a name `FindFunction` does not find: DuckDB handles `IF NOT EXISTS` and `OR REPLACE` itself. Fails
+	/// as not supported unless overridden.
+	virtual auto CreateMacro(MacroCreateInput &input) -> VirtualFunctionEntry &;
+	/// Drops a function or macro `FindFunction` found, for `DROP MACRO`, `DROP MACRO TABLE` or `DROP FUNCTION`: DuckDB
+	/// handles `IF EXISTS` itself. The object has to outlive the transactions that still use it. Fails as not
+	/// supported unless overridden.
+	virtual auto DropFunction(VirtualFunctionEntry &function, FunctionDropInput &input) -> void;
 
 protected:
 	/// Builds a schema of `database` named `name`.
@@ -9132,6 +9158,85 @@ public:
 
 	private:
 		ViewDropInput(void *info, void *transaction, void *context)
+		    : VirtualCatalogDropInput(info, transaction, context) {
+		}
+	};
+
+	/// The namespace of a function lookup or listing: what is called in an expression (scalar functions and macros),
+	/// or in a `FROM` clause (table functions and table macros).
+	enum class FunctionNamespace : uint8_t { SCALAR, TABLE };
+
+	/// What `FindFunction` works with. Borrowed, valid only for the call.
+	class FunctionFindInput final : public detail::VirtualCatalogInput {
+		friend struct detail::VirtualCatalogAccess;
+
+	public:
+		/// The name to resolve, as written in the statement. Borrowed, valid only for the call.
+		auto GetName() const -> std::string_view;
+		/// The namespace searched.
+		auto GetKind() const -> FunctionNamespace;
+
+	private:
+		FunctionFindInput(void *info, void *transaction, void *context);
+
+		void *info;
+	};
+
+	/// What `ListFunctions` works with. Borrowed, valid only for the call.
+	class FunctionListInput final : public detail::VirtualCatalogInput {
+		friend struct detail::VirtualCatalogAccess;
+
+	public:
+		/// The namespace listed. Entries of the other namespace are skipped if added.
+		auto GetKind() const -> FunctionNamespace;
+		/// Adds a function or macro of this schema to the listing. An entry added twice is listed once.
+		auto Add(VirtualFunctionEntry &entry) -> void;
+
+	private:
+		FunctionListInput(void *info, void *transaction, void *context);
+
+		void *info;
+	};
+
+	/// What `CreateMacro` works with: the macro `CREATE MACRO` describes, bound by DuckDB to check it. Borrowed,
+	/// valid only for the call.
+	class MacroCreateInput final : public VirtualCatalogCreateInput {
+		friend struct detail::VirtualCatalogAccess;
+
+	public:
+		/// Whether the macro is a table macro (`CREATE MACRO ... AS TABLE`).
+		auto IsTableMacro() const -> bool;
+		/// How many overloads the macro has, one per definition the statement lists.
+		auto GetOverloadCount() const -> idx_t;
+		/// The body of an overload as SQL in DuckDB's dialect: an expression, or the query of a table macro. Borrowed,
+		/// valid only for the call.
+		auto GetBody(idx_t overload) const -> std::string_view;
+		/// How many parameters an overload has, those with a default included.
+		auto GetParameterCount(idx_t overload) const -> idx_t;
+		/// The name of a parameter. Borrowed, valid only for the call.
+		auto GetParameterName(idx_t overload, idx_t index) const -> std::string_view;
+		/// The declared type of a parameter; nothing for a parameter declared without a type.
+		auto GetParameterType(idx_t overload, idx_t index) const -> std::optional<LogicalType>;
+		/// The default of a parameter as the SQL of an expression; nothing when it has none. Borrowed, valid only
+		/// for the call.
+		auto GetParameterDefault(idx_t overload, idx_t index) const -> std::optional<std::string_view>;
+		/// The macro as a `CREATE MACRO` statement, which `VirtualFunctionEntry` builds an equal macro from.
+		auto ToSQL() const -> std::string;
+
+	private:
+		MacroCreateInput(void *info, void *macro_info, void *transaction, void *context)
+		    : VirtualCatalogCreateInput(info, transaction, context), macro_info(macro_info) {
+		}
+
+		void *macro_info;
+	};
+
+	/// What `DropFunction` works with. Borrowed, valid only for the call.
+	class FunctionDropInput final : public VirtualCatalogDropInput {
+		friend struct detail::VirtualCatalogAccess;
+
+	private:
+		FunctionDropInput(void *info, void *transaction, void *context)
 		    : VirtualCatalogDropInput(info, transaction, context) {
 		}
 	};
@@ -9351,6 +9456,41 @@ public:
 	}
 
 private:
+	VirtualSchemaEntry &schema;
+};
+
+/// A function or macro of a schema of a virtual catalog: a table or scalar function that lives in the schema rather
+/// than in the system catalog, e.g. `FROM lake.snapshots()`, or a macro. Usable as it is, or derive from it to carry
+/// state.
+class VirtualFunctionEntry : public VirtualCatalogEntry {
+	friend struct detail::VirtualCatalogAccess;
+
+public:
+	enum class FunctionKind : uint8_t { SCALAR_FUNCTION, TABLE_FUNCTION, MACRO, TABLE_MACRO };
+
+	/// A table function of `schema`, under the name of the function. It binds and runs as if registered. User data
+	/// set on the function is consumed here.
+	/// @throws InvalidInputException When the function has no name or is not valid for registration.
+	VirtualFunctionEntry(VirtualSchemaEntry &schema, TableFunction function);
+	/// A scalar function of `schema`, under the name of the function: see the table function overload.
+	VirtualFunctionEntry(VirtualSchemaEntry &schema, ScalarFunction function);
+	/// A macro or table macro of `schema` from a `CREATE MACRO` statement in DuckDB's dialect, e.g. `CREATE MACRO
+	/// add_one(x) AS x + 1`. The catalog and schema the statement names are ignored, and the body is bound only when
+	/// the macro is called.
+	/// @throws InvalidInputException When the SQL is not a single `CREATE MACRO` statement.
+	VirtualFunctionEntry(VirtualSchemaEntry &schema, std::string_view create_macro_sql);
+
+	/// The schema the function belongs to.
+	auto GetSchema() const -> VirtualSchemaEntry & {
+		return schema;
+	}
+
+	/// What kind of function the entry is.
+	auto GetFunctionKind() const -> FunctionKind;
+
+private:
+	auto Build(void *builder) -> void;
+
 	VirtualSchemaEntry &schema;
 };
 
