@@ -119,6 +119,10 @@ struct HandleTraits<Expression> {
 	using handle = duckdb_v2_expression_handle;
 };
 template <>
+struct HandleTraits<ExpressionExecutor> {
+	using handle = duckdb_v2_expression_executor_handle;
+};
+template <>
 struct HandleTraits<ColumnDataCollection> {
 	using handle = duckdb_v2_column_data_collection_handle;
 };
@@ -625,6 +629,20 @@ auto LibraryVersion() -> std::string {
 auto RenderQuotedIdentifier(std::string_view name) -> std::string {
 	std::string_view name_str(name.data(), name.size());
 	return RenderText(duckdb_v2_identifier_render_quoted, name_str.data(), name_str.size());
+}
+
+auto RenderStringLiteral(std::string_view text) -> std::string {
+	std::string result;
+	result.reserve(text.size() + 2);
+	result += '\'';
+	for (auto c : text) {
+		if (c == '\'') {
+			result += '\'';
+		}
+		result += c;
+	}
+	result += '\'';
+	return result;
 }
 
 //---------------------------------------------------------------------------
@@ -6633,6 +6651,62 @@ auto Expression::GetCastMode() const -> CastMode {
 	auto mode = DUCKDB_V2_CAST_MODE_NORMAL;
 	CheckedAPICall(duckdb_v2_expression_cast_get_mode, handle(), &mode);
 	return static_cast<CastMode>(mode);
+}
+
+//----------------------------------------------------------------------------------------------------------------------
+// Expression Executor
+//----------------------------------------------------------------------------------------------------------------------
+
+ExpressionExecutor::ExpressionExecutor(void *impl) : detail::Handle<ExpressionExecutor>(impl) {
+}
+
+ExpressionExecutor::~ExpressionExecutor() {
+	auto executor = handle();
+	duckdb_v2_expression_executor_destroy(&executor);
+}
+
+auto ExpressionExecutor::Create(Factory &factory, std::string_view expression, const std::vector<std::string> &names,
+                                const std::vector<LogicalType> &types) -> ExpressionExecutor {
+	if (names.size() != types.size()) {
+		throw InvalidInputException("the expression executor has " + std::to_string(names.size()) +
+		                            " input names and " + std::to_string(types.size()) + " input types");
+	}
+	std::vector<const char *> name_pointers;
+	std::vector<idx_t> name_lengths;
+	for (const auto &name : names) {
+		name_pointers.push_back(name.data());
+		name_lengths.push_back(name.size());
+	}
+	const auto type_pointers = ExtractTypeHandles(types);
+	duckdb_v2_expression_executor_handle executor = nullptr;
+	CheckedAPICall(duckdb_v2_expression_executor_create, factory.handle(), expression.data(), expression.size(),
+	               name_pointers.data(), name_lengths.data(), type_pointers.data(), type_pointers.size(), &executor);
+	return ExpressionExecutor(executor);
+}
+
+auto ExpressionExecutor::GetKind() const -> ExpressionExecutorKind {
+	DUCKDB_V2_EXPRESSION_EXECUTOR_KIND kind = DUCKDB_V2_EXPRESSION_EXECUTOR_KIND_SCALAR;
+	CheckedAPICall(duckdb_v2_expression_executor_get_kind, handle(), &kind);
+	return kind == DUCKDB_V2_EXPRESSION_EXECUTOR_KIND_AGGREGATE ? ExpressionExecutorKind::AGGREGATE
+	                                                            : ExpressionExecutorKind::SCALAR;
+}
+
+auto ExpressionExecutor::GetReturnType() const -> LogicalType {
+	duckdb_v2_logical_type_handle type = nullptr;
+	CheckedAPICall(duckdb_v2_expression_executor_get_return_type, handle(), &type);
+	return detail::HandleFactory::Make<LogicalType>(type);
+}
+
+auto ExpressionExecutor::Execute(DataChunk &input, Vector &result) -> void {
+	CheckedAPICall(duckdb_v2_expression_executor_execute, handle(), input.handle(), result.handle());
+}
+
+auto ExpressionExecutor::Update(DataChunk &input) -> void {
+	CheckedAPICall(duckdb_v2_expression_executor_update, handle(), input.handle());
+}
+
+auto ExpressionExecutor::Finalize(Vector &result) -> void {
+	CheckedAPICall(duckdb_v2_expression_executor_finalize, handle(), result.handle());
 }
 
 //----------------------------------------------------------------------------------------------------------------------

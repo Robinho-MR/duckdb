@@ -2257,6 +2257,25 @@ typedef struct {
 	DUCKDB_V2_ERROR(*duckdb_v2_table_function_bind_get_expected_column_type)
 	(duckdb_v2_table_function_bind_info_handle info, idx_t index, duckdb_v2_logical_type_handle *type,
 	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_expression_executor_create)
+	(duckdb_v2_factory_handle factory, const char *expression, idx_t expression_length, const char *const *input_names,
+	 const idx_t *input_name_lengths, const duckdb_v2_logical_type_handle *input_types, idx_t input_count,
+	 duckdb_v2_expression_executor_handle *executor, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR (*duckdb_v2_expression_executor_destroy)(duckdb_v2_expression_executor_handle *executor);
+	DUCKDB_V2_ERROR(*duckdb_v2_expression_executor_execute)
+	(duckdb_v2_expression_executor_handle executor, duckdb_v2_data_chunk_handle input, duckdb_v2_vector_handle result,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_expression_executor_finalize)
+	(duckdb_v2_expression_executor_handle executor, duckdb_v2_vector_handle result, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_expression_executor_get_kind)
+	(duckdb_v2_expression_executor_handle executor, DUCKDB_V2_EXPRESSION_EXECUTOR_KIND *kind,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_expression_executor_get_return_type)
+	(duckdb_v2_expression_executor_handle executor, duckdb_v2_logical_type_handle *type,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_expression_executor_update)
+	(duckdb_v2_expression_executor_handle executor, duckdb_v2_data_chunk_handle input,
+	 duckdb_v2_error_info_handle *err);
 } duckdb_ext_api_v2;
 
 //===--------------------------------------------------------------------===//
@@ -3253,6 +3272,13 @@ inline duckdb_ext_api_v2 CreateAPIv2(void) {
 	    duckdb_v2_table_function_bind_get_expected_column_name;
 	result.duckdb_v2_table_function_bind_get_expected_column_type =
 	    duckdb_v2_table_function_bind_get_expected_column_type;
+	result.duckdb_v2_expression_executor_create = duckdb_v2_expression_executor_create;
+	result.duckdb_v2_expression_executor_destroy = duckdb_v2_expression_executor_destroy;
+	result.duckdb_v2_expression_executor_execute = duckdb_v2_expression_executor_execute;
+	result.duckdb_v2_expression_executor_finalize = duckdb_v2_expression_executor_finalize;
+	result.duckdb_v2_expression_executor_get_kind = duckdb_v2_expression_executor_get_kind;
+	result.duckdb_v2_expression_executor_get_return_type = duckdb_v2_expression_executor_get_return_type;
+	result.duckdb_v2_expression_executor_update = duckdb_v2_expression_executor_update;
 	return result;
 }
 
