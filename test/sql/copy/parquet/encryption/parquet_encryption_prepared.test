@@ -1,0 +1,64 @@
+# name: test/sql/copy/parquet/encryption/parquet_encryption_prepared.test
+# description: The key of an encrypted COPY can be a parameter, so that it does not appear in the query text
+# group: [encryption]
+
+require parquet
+
+statement ok
+SET force_mbedtls_unsafe = true
+
+statement ok
+PREPARE write_encrypted AS COPY (SELECT 42 AS i) TO $1 (FORMAT parquet, ENCRYPTION_CONFIG {footer_key_value: $2});
+
+statement ok
+EXECUTE write_encrypted('{TEST_DIR}/prepared_key_a.parquet', '0123456789112345'::BLOB);
+
+# each execution binds the key again
+statement ok
+EXECUTE write_encrypted('{TEST_DIR}/prepared_key_b.parquet', 'abcdefghijklmnop'::BLOB);
+
+query I
+SELECT i FROM read_parquet('{TEST_DIR}/prepared_key_a.parquet', encryption_config = {footer_key_value: '0123456789112345'::BLOB});
+----
+42
+
+query I
+SELECT i FROM read_parquet('{TEST_DIR}/prepared_key_b.parquet', encryption_config = {footer_key_value: 'abcdefghijklmnop'::BLOB});
+----
+42
+
+statement error
+SELECT i FROM read_parquet('{TEST_DIR}/prepared_key_b.parquet', encryption_config = {footer_key_value: '0123456789112345'::BLOB});
+----
+are you using the right key
+
+statement error
+SELECT i FROM read_parquet('{TEST_DIR}/prepared_key_a.parquet');
+----
+encrypted
+
+# the whole encryption config as one parameter
+statement ok
+PREPARE write_config AS COPY (SELECT 43 AS i) TO '{TEST_DIR}/prepared_config.parquet' (FORMAT parquet, ENCRYPTION_CONFIG $1);
+
+statement ok
+EXECUTE write_config({footer_key_value: '0123456789112345'::BLOB});
+
+query I
+SELECT i FROM read_parquet('{TEST_DIR}/prepared_config.parquet', encryption_config = {footer_key_value: '0123456789112345'::BLOB});
+----
+43
+
+statement error
+EXECUTE write_config({footer_key_value: NULL::BLOB});
+----
+Binder Error: Parquet encryption_config "footer_key_value" cannot be NULL
+
+# a parameter that is not given a value
+statement error
+EXECUTE write_config;
+----
+Values were not provided for the following parameters: 1
+
+statement ok
+SET force_mbedtls_unsafe = false

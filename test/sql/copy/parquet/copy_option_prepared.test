@@ -22,3 +22,95 @@ query II
 select * from '{TEST_DIR}/prepared_parquet_copy.parquet';
 ----
 42	true
+
+# a format option that is a parameter as a whole
+statement ok
+PREPARE kv_whole AS COPY (SELECT 1 AS i) TO '{TEST_DIR}/prepared_kv_whole.parquet' (FORMAT parquet, KV_METADATA $1);
+
+statement ok
+EXECUTE kv_whole({k: 'v'});
+
+query II
+SELECT key::VARCHAR, value::VARCHAR FROM parquet_kv_metadata('{TEST_DIR}/prepared_kv_whole.parquet');
+----
+k	v
+
+# the options are bound again at each execution: field ids
+statement ok
+PREPARE field_ids AS COPY (SELECT 1 AS i, 2 AS j) TO '{TEST_DIR}/prepared_field_ids.parquet' (FORMAT parquet, FIELD_IDS $1);
+
+statement ok
+EXECUTE field_ids({i: 7, j: 8});
+
+query II
+SELECT name, field_id FROM parquet_schema('{TEST_DIR}/prepared_field_ids.parquet') WHERE name <> 'duckdb_schema' ORDER BY name;
+----
+i	7
+j	8
+
+statement ok
+EXECUTE field_ids({i: 70, j: 80});
+
+query II
+SELECT name, field_id FROM parquet_schema('{TEST_DIR}/prepared_field_ids.parquet') WHERE name <> 'duckdb_schema' ORDER BY name;
+----
+i	70
+j	80
+
+# generic options take parameters as well
+statement ok
+PREPARE generic AS COPY (SELECT i, i % 2 AS p FROM range(4) t(i)) TO $1 (FORMAT parquet, PARTITION_BY $2, OVERWRITE $3, WRITE_PARTITION_COLUMNS $4);
+
+statement ok
+EXECUTE generic('{TEST_DIR}/prepared_partitioned', 'p', true, false);
+
+query II
+SELECT i, p FROM read_parquet('{TEST_DIR}/prepared_partitioned/**/*.parquet', hive_partitioning = true) ORDER BY i;
+----
+0	0
+1	1
+2	0
+3	1
+
+query I
+SELECT count(*) FROM parquet_schema('{TEST_DIR}/prepared_partitioned/p=0/*.parquet') WHERE name = 'p';
+----
+0
+
+statement ok
+EXECUTE generic('{TEST_DIR}/prepared_partitioned', 'p', true, true);
+
+query I
+SELECT count(*) FROM parquet_schema('{TEST_DIR}/prepared_partitioned/p=0/*.parquet') WHERE name = 'p';
+----
+1
+
+statement error
+EXECUTE generic('{TEST_DIR}/prepared_partitioned', 'nonexistent', true, false);
+----
+nonexistent
+
+statement error
+EXECUTE generic('{TEST_DIR}/prepared_partitioned', 'p', NULL::BOOLEAN, false);
+----
+NULL is not supported as a valid option for COPY option
+
+# an option that changes the result columns
+statement ok
+PREPARE files AS COPY (SELECT 42 AS i) TO '{TEST_DIR}/prepared_files.parquet' (FORMAT parquet, RETURN_FILES $1);
+
+query II
+EXECUTE files(true);
+----
+1	[{TEST_DIR}/prepared_files.parquet]
+
+query I
+EXECUTE files(false);
+----
+1
+
+# an option parameter needs a value
+statement error
+COPY (SELECT 42 AS i) TO '{TEST_DIR}/prepared_unbound.parquet' (FORMAT parquet, KV_METADATA $1);
+----
+<REGEX>:.*(cannot be used directly|Values were not provided for the following parameters).*
