@@ -296,9 +296,13 @@ public:
 
 	optional_ptr<SchemaCatalogEntry> LookupSchema(CatalogTransaction transaction, const EntryLookupInfo &schema_lookup,
 	                                              OnEntryNotFound if_not_found) override {
+		return LookupSchema(transaction, schema_lookup, if_not_found, false);
+	}
+	optional_ptr<SchemaCatalogEntry> LookupSchema(CatalogTransaction transaction, const EntryLookupInfo &schema_lookup,
+	                                              OnEntryNotFound if_not_found, bool is_ddl) {
 		return LookupSchemaPath(transaction, schema_lookup, if_not_found,
 		                        [&](const EntryLookupInfo &lookup) -> optional_ptr<CatalogEntry> {
-			                        return ResolveSchema(transaction, lookup.GetEntryName());
+			                        return ResolveSchema(transaction, lookup.GetEntryName(), is_ddl);
 		                        });
 	}
 
@@ -387,7 +391,7 @@ private:
 	bool ReplaceExisting(CatalogTransaction transaction, CatalogEntry &existing, CatalogType type,
 	                     OnCreateConflict on_conflict);
 
-	optional_ptr<CatalogEntry> ResolveSchema(CatalogTransaction transaction, const string &name);
+	optional_ptr<CatalogEntry> ResolveSchema(CatalogTransaction transaction, const string &name, bool is_ddl = false);
 	//! The transaction of this database a catalog transaction runs in.
 	CV2VCatalogTransaction &GetTransaction(CatalogTransaction transaction);
 
@@ -780,13 +784,16 @@ static void CheckSchemaOf(CV2VirtualCatalog &catalog, CV2VCatalogSchema &schema)
 //! Backs the schema find info handle.
 class CV2VCatalogSchemaFindInfo {
 public:
-	CV2VCatalogSchemaFindInfo(CV2VirtualCatalog &catalog, CV2VCatalogTransaction &transaction, const string &name)
-	    : catalog(catalog), transaction(transaction), name(name) {
+	CV2VCatalogSchemaFindInfo(CV2VirtualCatalog &catalog, CV2VCatalogTransaction &transaction, const string &name,
+	                          bool is_ddl)
+	    : catalog(catalog), transaction(transaction), name(name), is_ddl(is_ddl) {
 	}
 
 	CV2VirtualCatalog &catalog;
 	CV2VCatalogTransaction &transaction;
 	const string &name;
+	//! Whether the lookup is that of CREATE SCHEMA or DROP SCHEMA
+	bool is_ddl;
 	optional_ptr<CV2VCatalogSchema> result;
 };
 
@@ -833,12 +840,13 @@ CV2VCatalogTransaction &CV2VirtualCatalog::GetTransaction(CatalogTransaction tra
 	return Transaction::Get(transaction.GetContext(), *this).Cast<CV2VCatalogTransaction>();
 }
 
-optional_ptr<CatalogEntry> CV2VirtualCatalog::ResolveSchema(CatalogTransaction transaction, const string &name) {
+optional_ptr<CatalogEntry> CV2VirtualCatalog::ResolveSchema(CatalogTransaction transaction, const string &name,
+                                                            bool is_ddl) {
 	auto find_cb = definition.schema_find_cb;
 	if (!find_cb) {
 		return nullptr;
 	}
-	CV2VCatalogSchemaFindInfo info(*this, GetTransaction(transaction), name);
+	CV2VCatalogSchemaFindInfo info(*this, GetTransaction(transaction), name, is_ddl);
 	InvokeCatalogCallback(transaction.GetContext(),
 	                      [&](duckdb_v2_context_handle context, duckdb_v2_error_info_handle *err) {
 		                      find_cb(Convert(&info), Convert(this), Convert(&info.transaction), context, err);
@@ -1167,7 +1175,7 @@ optional_ptr<CatalogEntry> CV2VirtualCatalog::CreateSchema(CatalogTransaction tr
 		throw NotImplementedException("Nested schemas are not supported in %s databases", definition.name);
 	}
 	auto &name = info.SchemaName();
-	auto existing = ResolveSchema(transaction, name.GetIdentifierName());
+	auto existing = ResolveSchema(transaction, name.GetIdentifierName(), true);
 	if (existing && !ReplaceExisting(transaction, *existing, CatalogType::SCHEMA_ENTRY, info.on_conflict)) {
 		return nullptr;
 	}
@@ -1187,7 +1195,7 @@ optional_ptr<CatalogEntry> CV2VirtualCatalog::CreateSchema(CatalogTransaction tr
 void CV2VirtualCatalog::DropSchema(ClientContext &context, DropInfo &info) {
 	auto transaction = GetCatalogTransaction(context);
 	EntryLookupInfo lookup(CatalogType::SCHEMA_ENTRY, info.GetQualifiedName());
-	auto schema = LookupSchema(transaction, lookup, info.if_not_found);
+	auto schema = LookupSchema(transaction, lookup, info.if_not_found, true);
 	if (!schema) {
 		return;
 	}
@@ -1808,6 +1816,13 @@ DUCKDB_V2_ERROR duckdb_v2_vcatalog_schema_find_get_name(duckdb_v2_vcatalog_schem
 		*name = lookup_name.data();
 		*name_length = lookup_name.size();
 	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_vcatalog_schema_find_is_ddl(duckdb_v2_vcatalog_schema_find_info_handle info, bool *is_ddl,
+                                                      duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(is_ddl);
+	return WithErrorHandler(err, [&]() { *is_ddl = Convert(info)->is_ddl; });
 }
 
 DUCKDB_V2_ERROR duckdb_v2_vcatalog_schema_find_set_schema(duckdb_v2_vcatalog_schema_find_info_handle info,

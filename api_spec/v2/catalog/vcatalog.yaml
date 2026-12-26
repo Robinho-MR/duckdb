@@ -1586,6 +1586,32 @@ functions:
           `[[error_info_destroy]]`.
     return_type: ERROR
 
+  vcatalog_schema_find_is_ddl:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-22"]
+    description: |
+      Retrieves whether the lookup decides a schema statement: it is true only for the lookup `CREATE SCHEMA` does
+      before the schema create callback, which decides `IF NOT EXISTS` and whether the schema already exists, and for
+      the lookup `DROP SCHEMA` does before the schema drop callback, which decides `IF EXISTS` and whether the schema
+      exists. Every other lookup reports false: those that bind a statement, `USE`, and those that resolve the schema of
+      an entry. A vcatalog that hands out schemas without asking its backing store whether they exist can ask it for
+      these lookups only.
+    parameters:
+      info:
+        type: vcatalog_schema_find_info
+        description: The find info handle.
+      is_ddl:
+        type: bool
+        indirection: 1
+        kind: OUT
+        description: Receives whether the lookup is that of `CREATE SCHEMA` or `DROP SCHEMA`.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
   vcatalog_schema_find_set_schema:
     lifecycle:
       - ["unstable", "v2.1.0", "2026-11-05"]
