@@ -63,6 +63,7 @@ struct MemObserved {
 	std::vector<std::string> created_options;
 	std::string created_view_query;
 	std::vector<std::string> created_view_aliases;
+	std::vector<std::string> created_view_columns;
 	int cascade_drops = 0;
 	//! The drops that were told a create of the same name follows
 	int replace_drops = 0;
@@ -488,6 +489,11 @@ VirtualViewEntry &MemSchema::CreateView(ViewCreateInput &input) {
 	for (idx_t i = 0; i < input.GetColumnAliasCount(); i++) {
 		observed.created_view_aliases.emplace_back(input.GetColumnAlias(i));
 		info.AddColumnAlias(std::string(input.GetColumnAlias(i)));
+	}
+	observed.created_view_columns.clear();
+	for (idx_t i = 0; i < input.GetColumnCount(); i++) {
+		observed.created_view_columns.push_back(std::string(input.GetColumnName(i)) + " " +
+		                                        input.GetColumnType(i).ToText());
 	}
 	auto &slot = views[name];
 	slot = std::make_unique<VirtualViewEntry>(*this, info);
@@ -1249,6 +1255,11 @@ TEST_CASE("Stable C++API: virtual catalog DDL", "[cpp_api][cpp_api_vcatalog]") {
 		REQUIRE(observed.created_view_aliases[0] == "thrice");
 		// The query arrives as DuckDB renders it.
 		REQUIRE(observed.created_view_query == "SELECT (\"value\" * 3) FROM numbers");
+		// The columns the query was bound to, with the alias applied.
+		REQUIRE(observed.created_view_columns == std::vector<std::string> {"thrice BIGINT"});
+		conn.Execute("CREATE VIEW mem.main.pair AS SELECT value, value::VARCHAR AS text FROM numbers").Drain();
+		REQUIRE(observed.created_view_columns == std::vector<std::string> {"value BIGINT", "text VARCHAR"});
+		conn.Execute("DROP VIEW mem.main.pair").Drain();
 		// 30 + 33 + 36
 		REQUIRE(QueryBigint(conn, "SELECT sum(thrice)::BIGINT FROM mem.main.tripled") == 99);
 

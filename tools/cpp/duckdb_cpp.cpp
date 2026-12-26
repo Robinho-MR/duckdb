@@ -12298,6 +12298,25 @@ auto VirtualSchemaEntry::ViewCreateInput::GetColumnAlias(idx_t index) const -> s
 	                    static_cast<duckdb_v2_vcatalog_view_create_info_handle>(view_info), index);
 }
 
+auto VirtualSchemaEntry::ViewCreateInput::GetColumnCount() const -> idx_t {
+	idx_t count = 0;
+	CheckedAPICall(duckdb_v2_vcatalog_view_create_get_column_count,
+	               static_cast<duckdb_v2_vcatalog_view_create_info_handle>(view_info), &count);
+	return count;
+}
+
+auto VirtualSchemaEntry::ViewCreateInput::GetColumnName(idx_t index) const -> std::string_view {
+	return BorrowString(duckdb_v2_vcatalog_view_create_get_column_name,
+	                    static_cast<duckdb_v2_vcatalog_view_create_info_handle>(view_info), index);
+}
+
+auto VirtualSchemaEntry::ViewCreateInput::GetColumnType(idx_t index) const -> LogicalType {
+	duckdb_v2_logical_type_handle type = nullptr;
+	CheckedAPICall(duckdb_v2_vcatalog_view_create_get_column_type,
+	               static_cast<duckdb_v2_vcatalog_view_create_info_handle>(view_info), index, &type);
+	return detail::HandleFactory::Make<LogicalType>(type);
+}
+
 // --- Tables ---
 
 VirtualScanFunction::VirtualScanFunction(VirtualDatabase &database, TableFunction function) : scan(nullptr) {

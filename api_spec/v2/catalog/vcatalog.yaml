@@ -4173,6 +4173,84 @@ functions:
           `[[error_info_destroy]]`.
     return_type: ERROR
 
+  vcatalog_view_create_get_column_count:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-26"]
+    description: |
+      Retrieves how many columns the view's query was bound to, with the column aliases applied. Zero when the view is
+      created without binding its query, as with `DEFER_BINDING`.
+    parameters:
+      info:
+        type: vcatalog_view_create_info
+        description: The view create info handle.
+      count:
+        type: idx
+        indirection: 1
+        kind: OUT
+        description: Receives the number of columns.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  vcatalog_view_create_get_column_name:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-26"]
+    description: |
+      Retrieves the name of the bound column at the given index, its alias if the view declares one. Fails if the index
+      is out of bounds. The name is borrowed and valid only for the duration of the callback.
+    parameters:
+      info:
+        type: vcatalog_view_create_info
+        description: The view create info handle.
+      index:
+        type: idx
+        description: The index of the column.
+      name:
+        type: char
+        indirection: 2
+        const: true
+        kind: OUT_BORROW
+        description: Receives a borrowed pointer to the name. Valid only for the duration of the callback.
+      name_length:
+        type: idx
+        indirection: 1
+        kind: OUT
+        description: Receives the length of `*name` in bytes. `*name` is not guaranteed to be null-terminated.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  vcatalog_view_create_get_column_type:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-26"]
+    description: |
+      Retrieves the type of the bound column at the given index. Fails if the index is out of bounds. The returned type
+      is owned by the caller and must be destroyed via `[[logical_type_destroy]]`.
+    parameters:
+      info:
+        type: vcatalog_view_create_info
+        description: The view create info handle.
+      index:
+        type: idx
+        description: The index of the column.
+      type:
+        type: logical_type
+        indirection: 1
+        kind: OUT
+        description: Receives the column type. Owned by the caller; destroy via `[[logical_type_destroy]]`.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
   vcatalog_view_create_set_entry:
     lifecycle:
       - ["unstable", "v2.1.0", "2026-11-10"]
