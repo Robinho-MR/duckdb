@@ -5515,6 +5515,13 @@ auto AggregateFunction::FinalizeInput::GetResultOffset() const -> idx_t {
 	return offset;
 }
 
+auto AggregateFunction::FinalizeInput::GetFactory() const -> Factory {
+	duckdb_v2_factory_handle factory = nullptr;
+	CheckedAPICall(duckdb_v2_aggregate_function_finalize_get_factory,
+	               static_cast<duckdb_v2_aggregate_function_finalize_info_handle>(args), &factory);
+	return detail::HandleFactory::Make<Factory>(factory);
+}
+
 void *AggregateFunction::DestroyInput::GetBindDataInternal() const {
 	void *bind_data = nullptr;
 	CheckedAPICall(duckdb_v2_aggregate_function_destroy_get_bind_data,

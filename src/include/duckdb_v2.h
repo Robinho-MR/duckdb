@@ -11956,6 +11956,29 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_aggregate_function_finalize_get_result_of
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 /*!
+ * Borrows a factory to create values and types with while finalizing, e.g. to build the nested or VARIANT values a
+ * state keeps in an encoded form.
+ *
+ * The factory is the database's: it knows the built-in types and casts and the casts registered on the database, but
+ * not its catalog. Only the finalize callback has one; the export callback set with
+ * `duckdb_v2_aggregate_function_set_state_export_callback()` gets an error.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The finalize info handle.
+ * @param out_factory Receives the factory. Borrowed; valid only for the duration of the callback.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_aggregate_function_finalize_get_factory(
+    duckdb_v2_aggregate_function_finalize_info_handle info, duckdb_v2_factory_handle *out_factory,
+    duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
  * Retrieves the user data set via `duckdb_v2_aggregate_function_set_user_data()`.
  *
  * history:

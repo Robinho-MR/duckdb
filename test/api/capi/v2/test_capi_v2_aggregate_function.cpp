@@ -162,6 +162,35 @@ void SumPlusOneFinalize(duckdb_v2_aggregate_function_finalize_info_handle info, 
 	}
 }
 
+// Like SumFinalize, but writes every row as a value built with the finalize callback's factory.
+void SumThroughFactoryFinalize(duckdb_v2_aggregate_function_finalize_info_handle info,
+                               duckdb_v2_error_info_handle *err) {
+	void **states = nullptr;
+	idx_t count = 0;
+	idx_t offset = 0;
+	duckdb_v2_vector_handle result = nullptr;
+	duckdb_v2_factory_handle factory = nullptr;
+	if (duckdb_v2_aggregate_function_finalize_get_states(info, &states, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_aggregate_function_finalize_get_state_count(info, &count, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_aggregate_function_finalize_get_result(info, &result, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_aggregate_function_finalize_get_result_offset(info, &offset, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_aggregate_function_finalize_get_factory(info, &factory, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	for (idx_t i = 0; i < count; i++) {
+		duckdb_v2_value_handle value = nullptr;
+		if (duckdb_v2_value_create_bigint(factory, *static_cast<const int64_t *>(states[i]), &value, err) !=
+		    DUCKDB_V2_ERROR_NONE) {
+			return;
+		}
+		auto rc = duckdb_v2_vector_set_value(result, offset + i, value, err);
+		duckdb_v2_value_destroy(&value);
+		if (rc != DUCKDB_V2_ERROR_NONE) {
+			return;
+		}
+	}
+}
+
 // Registers a sum aggregate `name`(INTEGER) -> BIGINT with the given finalize callback, and destroys the builder
 // handle.
 void RegisterSumAggregate(EnvFixture &fx, std::string_view name,
@@ -1048,9 +1077,22 @@ void ClearStateTypeBind(duckdb_v2_function_bind_info_handle, duckdb_v2_aggregate
 	duckdb_v2_aggregate_function_bind_set_state_type(result, nullptr, DUCKDB_V2_AGGREGATE_STATE_LAYOUT_NONE, err);
 }
 
+// The error code an export callback got when it asked for a factory.
+DUCKDB_V2_ERROR agg_export_factory_code = DUCKDB_V2_ERROR_NONE;
+
+// Exports like SumFinalize, after recording whether a factory was handed out.
+void FactoryProbeExport(duckdb_v2_aggregate_function_finalize_info_handle info, duckdb_v2_error_info_handle *err) {
+	duckdb_v2_factory_handle factory = nullptr;
+	duckdb_v2_error_info_handle probe_err = nullptr;
+	agg_export_factory_code = duckdb_v2_aggregate_function_finalize_get_factory(info, &factory, &probe_err);
+	duckdb_v2_error_info_destroy(&probe_err);
+	SumFinalize(info, err);
+}
+
 // Registers a sum over INTEGER whose BIGINT states have the given state layout.
 void RegisterStateSum(EnvFixture &fx, std::string_view name, DUCKDB_V2_AGGREGATE_STATE_LAYOUT layout,
-                      duckdb_v2_aggregate_function_bind_callback_fn bind = nullptr) {
+                      duckdb_v2_aggregate_function_bind_callback_fn bind = nullptr,
+                      duckdb_v2_aggregate_function_finalize_callback_fn export_callback = SumFinalize) {
 	auto integer = MakeType(fx.factory, DUCKDB_V2_LOGICAL_TYPE_ID_INTEGER);
 	auto bigint = MakeType(fx.factory, DUCKDB_V2_LOGICAL_TYPE_ID_BIGINT);
 
@@ -1068,7 +1110,7 @@ void RegisterStateSum(EnvFixture &fx, std::string_view name, DUCKDB_V2_AGGREGATE
 	}
 	if (layout == DUCKDB_V2_AGGREGATE_STATE_LAYOUT_CUSTOM) {
 		// the export writes the state as the BIGINT it finalizes to
-		REQUIRE(duckdb_v2_aggregate_function_set_state_export_callback(function, SumFinalize, nullptr) ==
+		REQUIRE(duckdb_v2_aggregate_function_set_state_export_callback(function, export_callback, nullptr) ==
 		        DUCKDB_V2_ERROR_NONE);
 		REQUIRE(duckdb_v2_aggregate_function_set_state_import_callback(function, SumImport, nullptr) ==
 		        DUCKDB_V2_ERROR_NONE);
@@ -1112,6 +1154,24 @@ TEST_CASE("V2 aggregate: a CUSTOM state type exports through the callbacks", "[c
 	REQUIRE(agg_import_probe.rows > 0);
 	REQUIRE(agg_import_probe.user_data == nullptr);
 	REQUIRE(agg_import_probe.bind_data == nullptr);
+}
+
+TEST_CASE("V2 aggregate: only the finalize callback gets a factory", "[capi_v2][aggregate_function]") {
+	EnvFixture fx;
+	RegisterSumAggregate(fx, "factory_sum", SumThroughFactoryFinalize);
+	REQUIRE(AggQueryI64(fx.conn, "SELECT factory_sum(r::INTEGER) FROM range(5000) t(r)") == 5000LL * 4999 / 2);
+	REQUIRE(AggQueryI64(fx.conn, "SELECT sum(s)::BIGINT FROM (SELECT factory_sum(r::INTEGER) AS s "
+	                             "FROM range(5000) t(r) GROUP BY r % 3000)") == 5000LL * 4999 / 2);
+
+	RegisterStateSum(fx, "probe_export_sum", DUCKDB_V2_AGGREGATE_STATE_LAYOUT_CUSTOM, nullptr, FactoryProbeExport);
+	agg_export_factory_code = DUCKDB_V2_ERROR_NONE;
+	REQUIRE(AggQueryI64(fx.conn, "SELECT (probe_export_sum(r::INTEGER) EXPORT_STATE)::BIGINT FROM range(10) t(r)") ==
+	        45);
+	REQUIRE(agg_export_factory_code == DUCKDB_V2_ERROR_INPUT_INVALID);
+
+	duckdb_v2_factory_handle factory = nullptr;
+	REQUIRE(duckdb_v2_aggregate_function_finalize_get_factory(nullptr, &factory, nullptr) ==
+	        DUCKDB_V2_ERROR_INPUT_INVALID);
 }
 
 TEST_CASE("V2 aggregate: the bind callback can remove the state type", "[capi_v2][aggregate_function]") {

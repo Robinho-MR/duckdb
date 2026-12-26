@@ -179,6 +179,8 @@ public:
 	idx_t state_count = 0;
 	Vector *result = nullptr;
 	idx_t result_offset = 0;
+	//! Set for the finalize callback only, not for the export callback
+	optional_ptr<CV2Factory> factory;
 };
 
 static auto Convert(duckdb_v2_aggregate_function_finalize_info_handle info) -> CV2AggregateFinalizeInfo * {
@@ -347,6 +349,26 @@ static auto Convert(CV2AggregateWindowInfo *info) -> duckdb_v2_aggregate_functio
 	return reinterpret_cast<duckdb_v2_aggregate_function_window_info_handle>(info);
 }
 
+//! The factory of a database: built-in types and casts and the casts registered on it, no catalog.
+class CV2DatabaseFactory final : public CV2Factory {
+public:
+	explicit CV2DatabaseFactory(DatabaseInstance &db) : db(db) {
+	}
+
+	DatabaseInstance &GetDatabase() override {
+		return db;
+	}
+	optional_ptr<ClientContext> TryGetClientContext() override {
+		return nullptr;
+	}
+	void WithTransaction(const std::function<void(ClientContext &)> &fn) override {
+		throw InvalidInputException("this requires a catalog: the factory of a finalize callback has none");
+	}
+
+private:
+	DatabaseInstance &db;
+};
+
 class CV2AggregateFunctionInfo : public AggregateFunctionInfo {
 public:
 	duckdb_v2_aggregate_function_bind_callback_fn bind_cb = nullptr;
@@ -365,6 +387,8 @@ public:
 	//! The state type of every call site, unless the bind callback replaces it
 	LogicalType state_type;
 	DUCKDB_V2_AGGREGATE_STATE_LAYOUT state_layout = DUCKDB_V2_AGGREGATE_STATE_LAYOUT_NONE;
+	//! The factory of the database the function is registered on, handed to the finalize callback
+	shared_ptr<CV2Factory> factory;
 };
 
 static auto CheckStateLayout(DUCKDB_V2_AGGREGATE_STATE_LAYOUT layout) -> void {
@@ -947,7 +971,7 @@ static auto SizeFinalizeResult(Vector &result, idx_t size) -> void {
 
 static auto RunFinalizeCallback(duckdb_v2_aggregate_function_finalize_callback_fn callback, Vector &state,
                                 AggregateFinalizeInputData &finalize_input_data, Vector &result, idx_t count,
-                                idx_t offset) -> void {
+                                idx_t offset, bool with_factory) -> void {
 	const auto &info = finalize_input_data.function.GetExtraFunctionInfo().Cast<CV2AggregateFunctionInfo>();
 
 	state.Flatten();
@@ -960,6 +984,9 @@ static auto RunFinalizeCallback(duckdb_v2_aggregate_function_finalize_callback_f
 	args.state_count = count;
 	args.result = &result;
 	args.result_offset = offset;
+	if (with_factory) {
+		args.factory = info.factory.get();
+	}
 
 	CV2ErrorInfo err = {};
 	auto err_ptr = Convert(&err);
@@ -973,13 +1000,13 @@ static auto RunFinalizeCallback(duckdb_v2_aggregate_function_finalize_callback_f
 static auto CV2AggregateFinalize(Vector &state, AggregateFinalizeInputData &finalize_input_data, Vector &result,
                                  idx_t count, idx_t offset) -> void {
 	const auto &info = finalize_input_data.function.GetExtraFunctionInfo().Cast<CV2AggregateFunctionInfo>();
-	RunFinalizeCallback(info.finalize_cb, state, finalize_input_data, result, count, offset);
+	RunFinalizeCallback(info.finalize_cb, state, finalize_input_data, result, count, offset, true);
 }
 
 static auto CV2AggregateExport(Vector &state, AggregateFinalizeInputData &finalize_input_data, Vector &result,
                                idx_t count, idx_t offset) -> void {
 	const auto &info = finalize_input_data.function.GetExtraFunctionInfo().Cast<CV2AggregateFunctionInfo>();
-	RunFinalizeCallback(info.export_cb, state, finalize_input_data, result, count, offset);
+	RunFinalizeCallback(info.export_cb, state, finalize_input_data, result, count, offset, false);
 }
 
 static auto CV2AggregateImport(AggregateImportInputData &input) -> void {
@@ -1257,6 +1284,7 @@ public:
 				function.SetWindowInitCallback(CV2WindowInit);
 			}
 		}
+		info.factory = make_shared_ptr<CV2DatabaseFactory>(target);
 		function.SetExtraFunctionInfo<CV2AggregateFunctionInfo>(std::move(info));
 
 		return function;
@@ -1766,6 +1794,22 @@ duckdb_v2_aggregate_function_finalize_get_result_offset(duckdb_v2_aggregate_func
 	DUCKDB_CHECK_ARG(info);
 	DUCKDB_CHECK_ARG(offset);
 	return WithErrorHandler(err, [&]() { *offset = Convert(info)->result_offset; });
+}
+
+DUCKDB_V2_ERROR
+duckdb_v2_aggregate_function_finalize_get_factory(duckdb_v2_aggregate_function_finalize_info_handle info,
+                                                  duckdb_v2_factory_handle *out_factory,
+                                                  duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(out_factory);
+	*out_factory = nullptr;
+	return WithErrorHandler(err, [&]() {
+		auto factory = Convert(info)->factory;
+		if (!factory) {
+			throw duckdb::InvalidInputException("a factory is only available to the finalize callback, not to export");
+		}
+		*out_factory = Convert(factory.get());
+	});
 }
 
 DUCKDB_V2_ERROR
