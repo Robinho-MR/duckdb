@@ -672,7 +672,7 @@ BaseStatistics BaseStatistics::FromConstantType(const Value &input) {
 		auto result = ListStats::CreateEmpty(input.type());
 		auto &child_stats = ListStats::GetChildStats(result);
 		if (!input.IsNull()) {
-			auto &list_children = ListValue::GetChildren(input);
+			auto list_children = ListValue::GetChildren(input);
 			ListStats::SetLengthBounds(result, list_children.size(), list_children.size());
 			SetElementStats(child_stats, list_children);
 		}
@@ -686,7 +686,7 @@ BaseStatistics BaseStatistics::FromConstantType(const Value &input) {
 				StructStats::SetChildStats(result, i, FromConstant(Value(child_types[i].second)));
 			}
 		} else {
-			auto &struct_children = StructValue::GetChildren(input);
+			auto struct_children = StructValue::GetChildren(input);
 			for (idx_t i = 0; i < child_types.size(); i++) {
 				StructStats::SetChildStats(result, i, FromConstant(struct_children[i]));
 			}

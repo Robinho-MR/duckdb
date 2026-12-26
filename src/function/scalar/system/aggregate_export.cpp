@@ -338,7 +338,7 @@ void ParseStateParameters(const Value &parameters, vector<LogicalType> &argument
 		}
 		if (!val.IsNull() && val.type().id() == LogicalTypeId::STRUCT) {
 			// (type, value) pair
-			auto &children = StructValue::GetChildren(val);
+			auto children = StructValue::GetChildren(val);
 			if (children.size() != 2 || children[0].IsNull() || children[0].type().id() != LogicalTypeId::TYPE ||
 			    children[1].type().id() != LogicalTypeId::VARIANT) {
 				throw InternalException("Aggregate state parameter entry should be a (type, value) pair");
@@ -470,7 +470,7 @@ vector<LogicalType> GetStateKeyCollations(const LogicalType &state_type, idx_t c
 	if (!recorded) {
 		return keys;
 	}
-	auto &values = ListValue::GetChildren(*recorded);
+	auto values = ListValue::GetChildren(*recorded);
 	for (idx_t i = 0; i < values.size() && i < column_count; i++) {
 		if (!values[i].IsNull()) {
 			keys[i] = TypeValue::GetType(values[i]);
@@ -536,8 +536,8 @@ namespace {
 
 // the parameters with the collations of both lists
 Value CombineStateParameters(const Value &left, const Value &right) {
-	auto &left_entries = ListValue::GetChildren(left);
-	auto &right_entries = ListValue::GetChildren(right);
+	auto left_entries = ListValue::GetChildren(left);
+	auto right_entries = ListValue::GetChildren(right);
 	vector<Value> entries;
 	for (idx_t i = 0; i < left_entries.size(); i++) {
 		auto &left_entry = left_entries[i];
@@ -547,8 +547,8 @@ Value CombineStateParameters(const Value &left, const Value &right) {
 			    Value::TYPE(MergeCollations(TypeValue::GetType(left_entry), TypeValue::GetType(right_entry))));
 			continue;
 		}
-		auto &left_pair = StructValue::GetChildren(left_entry);
-		auto &right_pair = StructValue::GetChildren(right_entry);
+		auto left_pair = StructValue::GetChildren(left_entry);
+		auto right_pair = StructValue::GetChildren(right_entry);
 		child_list_t<Value> pair;
 		pair.emplace_back(
 		    "type", Value::TYPE(MergeCollations(TypeValue::GetType(left_pair[0]), TypeValue::GetType(right_pair[0]))));
@@ -937,7 +937,7 @@ void ParseConstantParameters(const Value &constants, idx_t argument_count, map<i
 		throw BinderException("to_aggregate_state: the constant parameters must be a list with one entry per argument "
 		                      "(use NULL for arguments that are not bound to a constant), e.g. [NULL, '|']");
 	}
-	auto &children = ListValue::GetChildren(constants);
+	auto children = ListValue::GetChildren(constants);
 	if (children.size() != argument_count) {
 		throw BinderException("to_aggregate_state: the constant parameters list has %llu entries but the aggregate has "
 		                      "%llu arguments - it must have exactly one entry per argument (use NULL for arguments "
@@ -969,7 +969,7 @@ void ParseOrderBys(const Value &order_value, idx_t column_count, vector<SortedAg
 			throw BinderException("to_aggregate_state: each ORDER BY entry must be a {column, order} struct");
 		}
 		auto &field_types = StructType::GetChildTypes(entry.type());
-		auto &field_values = StructValue::GetChildren(entry);
+		auto field_values = StructValue::GetChildren(entry);
 		Value column, order;
 		for (idx_t f = 0; f < field_types.size(); f++) {
 			if (field_types[f].first == "column") {

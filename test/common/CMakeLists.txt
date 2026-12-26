@@ -78,6 +78,7 @@ set(TEST_COMMON_VALUES
     test_logical_type_immutable.cpp
     test_type_visitor.cpp
     test_value_to_sql_string.cpp
+    test_nested_value_any.cpp
     test_wide_decimal_cast.cpp)
 set_source_files_properties(${TEST_COMMON_VALUES} PROPERTIES UNITY_GROUP values)
 

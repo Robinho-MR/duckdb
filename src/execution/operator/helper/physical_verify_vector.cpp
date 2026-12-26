@@ -56,7 +56,7 @@ struct ConstantOrSequenceInfo {
 	bool is_constant = true;
 };
 
-static const vector<Value> &GetNestedValueChildren(const Value &value) {
+static vector<Value> GetNestedValueChildren(const Value &value) {
 	switch (value.type().InternalType()) {
 	case PhysicalType::STRUCT:
 		return StructValue::GetChildren(value);
@@ -81,8 +81,8 @@ static bool CanShareConstantValue(const Value &left, const Value &right) {
 	case PhysicalType::LIST:
 	case PhysicalType::ARRAY: {
 		// Compare VARIANT storage children directly to preserve payload types and object fields.
-		auto &left_children = GetNestedValueChildren(left);
-		auto &right_children = GetNestedValueChildren(right);
+		auto left_children = GetNestedValueChildren(left);
+		auto right_children = GetNestedValueChildren(right);
 		if (left_children.size() != right_children.size()) {
 			return false;
 		}

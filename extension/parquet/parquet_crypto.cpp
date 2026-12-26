@@ -146,7 +146,7 @@ ParquetEncryptionConfig::ParquetEncryptionConfig(ClientContext &context, const V
 		throw BinderException("Parquet encryption_config must be of type STRUCT");
 	}
 	const auto &child_types = StructType::GetChildTypes(arg.type());
-	auto &children = StructValue::GetChildren(arg);
+	auto children = StructValue::GetChildren(arg);
 	const auto &keys = ParquetKeys::Get(context);
 	for (idx_t i = 0; i < StructType::GetChildCount(arg.type()); i++) {
 		auto &struct_key = child_types[i].first;
