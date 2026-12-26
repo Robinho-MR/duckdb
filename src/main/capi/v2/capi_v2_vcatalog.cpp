@@ -52,6 +52,7 @@ struct CV2VCatalogDefinition {
 	duckdb_v2_vcatalog_table_drop_callback_fn table_drop_cb = nullptr;
 	duckdb_v2_vcatalog_view_create_callback_fn view_create_cb = nullptr;
 	duckdb_v2_vcatalog_view_drop_callback_fn view_drop_cb = nullptr;
+	duckdb_v2_vcatalog_table_cardinality_callback_fn table_cardinality_cb = nullptr;
 	shared_ptr<CV2UserData> user_data;
 
 	void *GetUserData() const {
@@ -200,9 +201,8 @@ public:
 		return vector<column_t>();
 	}
 
-	TableStorageInfo GetStorageInfo(ClientContext &context) override {
-		return TableStorageInfo();
-	}
+	//! The number of rows the table cardinality callback reports, if any
+	TableStorageInfo GetStorageInfo(ClientContext &context) override;
 
 	//! Throws unless the table can be handed to DuckDB as a table of `schema`.
 	void VerifyParent(const CV2VCatalogSchema &schema) const {
@@ -1323,6 +1323,26 @@ TableFunction CV2VCatalogTable::GetScanFunction(ClientContext &context, unique_p
 	return function;
 }
 
+TableStorageInfo CV2VCatalogTable::GetStorageInfo(ClientContext &context) {
+	TableStorageInfo result;
+	auto &database = ParentCatalog().Cast<CV2VirtualCatalog>();
+	auto cardinality_cb = database.definition.table_cardinality_cb;
+	if (!cardinality_cb) {
+		return result;
+	}
+	auto &transaction = Transaction::Get(context, database).Cast<CV2VCatalogTransaction>();
+	idx_t cardinality = 0;
+	bool present = false;
+	InvokeCatalogCallback(context, [&](duckdb_v2_context_handle callback_context, duckdb_v2_error_info_handle *err) {
+		cardinality_cb(Convert(&database), Convert(&transaction), Convert(static_cast<CatalogEntry *>(this)),
+		               callback_context, &cardinality, &present, err);
+	});
+	if (present) {
+		result.cardinality = cardinality;
+	}
+	return result;
+}
+
 class CV2VCatalogTransactionManager final : public TransactionManager {
 public:
 	CV2VCatalogTransactionManager(AttachedDatabase &db, CV2VirtualCatalog &catalog)
@@ -1553,6 +1573,14 @@ DUCKDB_V2_ERROR duckdb_v2_vcatalog_set_attach_callback(duckdb_v2_vcatalog_handle
                                                        duckdb_v2_error_info_handle *err) {
 	DUCKDB_CHECK_ARG(vcatalog);
 	return WithErrorHandler(err, [&]() { Convert(vcatalog)->definition.attach_cb = callback; });
+}
+
+DUCKDB_V2_ERROR
+duckdb_v2_vcatalog_set_table_cardinality_callback(duckdb_v2_vcatalog_handle vcatalog,
+                                                  duckdb_v2_vcatalog_table_cardinality_callback_fn callback,
+                                                  duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(vcatalog);
+	return WithErrorHandler(err, [&]() { Convert(vcatalog)->definition.table_cardinality_cb = callback; });
 }
 
 DUCKDB_V2_ERROR

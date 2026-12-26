@@ -9231,6 +9231,7 @@ class VirtualTableEntry : public VirtualCatalogEntry {
 
 public:
 	class ScanBindInput;
+	class CardinalityInput;
 
 	/// Builds a table of `schema` from `info`.
 	/// @throws InvalidInputException When the table has no columns or two columns of the same name, a column
@@ -9255,6 +9256,11 @@ public:
 	/// Binds a scan of the table: called once per reference to the table in a query, in place of the bind callback
 	/// of the scan function. Sets what the scan needs as bind data. Does nothing unless overridden.
 	virtual auto BindScan(ScanBindInput &input) -> void;
+
+	/// The number of rows of the table, as `duckdb_tables()` reports it in `estimated_size`; nothing when unknown.
+	/// Called for every table `duckdb_tables()` lists, so it must answer from metadata the catalog already holds,
+	/// without reading data files or asking a remote catalog. Returns nothing unless overridden.
+	virtual auto GetCardinality(CardinalityInput &input) -> std::optional<idx_t>;
 
 private:
 	VirtualSchemaEntry &schema;
@@ -9290,6 +9296,14 @@ public:
 		void SetBindDataInternal(void *data, bool (*equals)(void *a, void *b), void (*destructor)(void *));
 
 		void *info;
+	};
+
+	/// What `GetCardinality` works with. Borrowed, valid only for the call.
+	class CardinalityInput final : public detail::VirtualCatalogInput {
+		friend struct detail::VirtualCatalogAccess;
+
+	private:
+		CardinalityInput(void *transaction, void *context);
 	};
 };
 
