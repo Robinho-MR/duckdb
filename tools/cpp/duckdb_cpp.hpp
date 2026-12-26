@@ -9485,7 +9485,7 @@ public:
 	/// @throws InvalidInputException When the definition does not start with a rule name and `<-`.
 	auto AddRule(const std::string &definition) & -> GrammarExtension &;
 	/// Adds a statement rule `Name <- Expression`, tried before DuckDB's own statements and before the statement rules
-	/// added earlier. `callback` runs for every statement that matches it.
+	/// added earlier, and also after `EXPLAIN`. `callback` runs for every statement that matches it.
 	/// @throws InvalidInputException When the definition does not start with a rule name and `<-`, or the callback is
 	/// missing.
 	auto AddStatement(const std::string &definition, StatementCallback callback) & -> GrammarExtension &;
