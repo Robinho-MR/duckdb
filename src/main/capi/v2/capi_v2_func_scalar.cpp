@@ -988,6 +988,28 @@ DUCKDB_V2_ERROR duckdb_v2_scalar_function_stats_get_arg_stats(duckdb_v2_scalar_f
 	});
 }
 
+DUCKDB_V2_ERROR duckdb_v2_scalar_function_stats_set_bind_data(duckdb_v2_scalar_function_stats_info_handle info,
+                                                              duckdb_v2_opaque *data,
+                                                              duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(data);
+	return WithErrorHandler(err, [&]() {
+		auto &stats_info = *Convert(info);
+		auto handle =
+		    data->ptr ? duckdb::make_shared_ptr<CV2UserData>(data->ptr, data->destroy, data->equals) : nullptr;
+		auto &bind_data = stats_info.input->bind_data;
+		if (bind_data) {
+			bind_data.write().Cast<CV2FunctionData>().handle = std::move(handle);
+		} else {
+			// A function without a bind callback has no bind data yet
+			auto fresh = duckdb::make_uniq<CV2FunctionData>();
+			fresh->handle = std::move(handle);
+			bind_data = duckdb::unique_ptr<duckdb::FunctionData>(std::move(fresh));
+		}
+		stats_info.in_bind_data = data->ptr;
+	});
+}
+
 DUCKDB_V2_ERROR duckdb_v2_scalar_function_stats_get_result_stats(duckdb_v2_scalar_function_stats_info_handle info,
                                                                  duckdb_v2_stats_handle *stats,
                                                                  duckdb_v2_error_info_handle *err) {

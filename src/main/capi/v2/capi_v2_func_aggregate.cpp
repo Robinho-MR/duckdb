@@ -3,6 +3,7 @@
 #include "duckdb/main/capi_v2/capi_v2_function_internal.hpp"
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/function/aggregate_function.hpp"
+#include "duckdb/storage/statistics/node_statistics.hpp"
 #include "duckdb/parser/parsed_data/create_aggregate_function_info.hpp"
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
 
@@ -162,6 +163,8 @@ public:
 	const BoundAggregateFunction &function;
 	vector<CV2Stats> arg_stats;
 	CV2Stats result_stats;
+	//! The call site's bind data and the cardinality of its input
+	optional_ptr<AggregateStatisticsInput> input;
 };
 
 static auto Convert(duckdb_v2_aggregate_function_stats_info_handle info) -> CV2AggregateStatsInfo * {
@@ -358,6 +361,7 @@ static auto CV2AggregateStats(ClientContext &context, BoundAggregateExpression &
 	CV2AggregateStatsInfo args(function, result);
 	args.in_user_data = info.user_data ? info.user_data->GetData() : nullptr;
 	args.in_bind_data = GetUserBindData(input.bind_data.get());
+	args.input = &input;
 	args.arg_stats.reserve(input.child_stats.size());
 	for (const auto &child_stats : input.child_stats) {
 		args.arg_stats.emplace_back(child_stats);
@@ -895,6 +899,37 @@ DUCKDB_V2_ERROR duckdb_v2_aggregate_function_stats_get_arg_stats(duckdb_v2_aggre
 			    "Index out of bounds in duckdb_v2_aggregate_function_stats_get_arg_stats");
 		}
 		*stats = Convert(&stats_info.arg_stats[index]);
+	});
+}
+
+DUCKDB_V2_ERROR
+duckdb_v2_aggregate_function_stats_get_max_cardinality(duckdb_v2_aggregate_function_stats_info_handle info,
+                                                       bool *has_max_cardinality, idx_t *max_cardinality,
+                                                       duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(has_max_cardinality);
+	DUCKDB_CHECK_ARG(max_cardinality);
+	return WithErrorHandler(err, [&]() {
+		auto node_stats = Convert(info)->input->node_stats;
+		*has_max_cardinality = node_stats && node_stats->has_max_cardinality;
+		if (*has_max_cardinality) {
+			*max_cardinality = node_stats->max_cardinality;
+		}
+	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_aggregate_function_stats_set_bind_data(duckdb_v2_aggregate_function_stats_info_handle info,
+                                                                 duckdb_v2_opaque *data,
+                                                                 duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(data);
+	return WithErrorHandler(err, [&]() {
+		auto &stats_info = *Convert(info);
+		// Every V2 call site carries bind data, which tells the aggregates apart; only the user's part is replaced
+		auto &bind_data = stats_info.input->bind_data.write().Cast<CV2AggregateFunctionData>();
+		bind_data.handle =
+		    data->ptr ? duckdb::make_shared_ptr<CV2UserData>(data->ptr, data->destroy, data->equals) : nullptr;
+		stats_info.in_bind_data = data->ptr;
 	});
 }
 
