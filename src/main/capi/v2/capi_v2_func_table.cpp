@@ -533,18 +533,34 @@ static auto CV2TableStats(ClientContext &context, TableFunctionGetStatisticsInpu
 	const auto &data = input.bind_data->Cast<CV2TableFunctionData>();
 	const auto &info = *data.info;
 
-	// The callback only describes whole declared columns, not virtual columns or fields extracted from a column
+	// The callback describes whole declared columns and the file_row_number virtual column, not fields extracted from
+	// a column
 	const auto &column_index = input.column_index;
-	if (!column_index.HasPrimaryIndex() || column_index.HasChildren() || column_index.IsVirtualColumn() ||
-	    column_index.GetPrimaryIndex() >= data.column_types.size()) {
+	if (!column_index.HasPrimaryIndex() || column_index.HasChildren()) {
 		return nullptr;
 	}
+	LogicalType type;
+	column_t callback_index;
+	if (column_index.IsVirtualColumn()) {
+		if (!info.file_row_number ||
+		    column_index.GetPrimaryIndex() != MultiFileReader::COLUMN_IDENTIFIER_FILE_ROW_NUMBER) {
+			return nullptr;
+		}
+		type = LogicalType::BIGINT;
+		callback_index = CV2ScanColumnIndex(column_index.GetPrimaryIndex(), nullptr);
+	} else {
+		if (column_index.GetPrimaryIndex() >= data.column_types.size()) {
+			return nullptr;
+		}
+		type = data.column_types[column_index.GetPrimaryIndex()];
+		callback_index = column_index.GetPrimaryIndex();
+	}
 
-	auto result = BaseStatistics::CreateUnknown(data.column_types[column_index.GetPrimaryIndex()]);
+	auto result = BaseStatistics::CreateUnknown(type);
 	CV2TableStatsInfo args(result);
 	args.in_user_data = info.user_data ? info.user_data->GetData() : nullptr;
 	args.in_bind_data = data.handle ? data.handle->GetData() : nullptr;
-	args.in_column_index = column_index.GetPrimaryIndex();
+	args.in_column_index = callback_index;
 
 	CV2ErrorInfo err = {};
 	auto err_ptr = Convert(&err);

@@ -233,6 +233,66 @@ DUCKDB_V2_ERROR RegisterMultiFile(EnvFixture &fx, std::string_view name, std::st
 	return rc;
 }
 
+// ---------------------------------------------------------------------------
+// mf_row_stats_file(file): mf_rows_file with a file_row_number virtual column, its statistics [0, 9] and no NULL.
+// ---------------------------------------------------------------------------
+
+struct RowNumberStatsProbe {
+	idx_t virtual_calls = 0;
+	idx_t declared_calls = 0;
+	idx_t exec_calls = 0;
+	DUCKDB_V2_ERROR set_rc = DUCKDB_V2_ERROR_NONE;
+};
+RowNumberStatsProbe row_number_stats_probe;
+
+void RowNumberStatsCb(duckdb_v2_table_function_stats_info_handle info, duckdb_v2_context_handle context,
+                      duckdb_v2_error_info_handle *err) {
+	idx_t column = 0;
+	duckdb_v2_stats_handle result = nullptr;
+	duckdb_v2_factory_handle factory = nullptr;
+	if (duckdb_v2_table_function_stats_get_column_index(info, &column, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_table_function_stats_get_result_stats(info, &result, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_context_get_factory(context, &factory, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	const idx_t virtual_start = static_cast<idx_t>(1) << 63;
+	if (column != virtual_start + DUCKDB_V2_TABLE_VIRTUAL_COLUMN_FILE_ROW_NUMBER) {
+		row_number_stats_probe.declared_calls++;
+		return;
+	}
+	row_number_stats_probe.virtual_calls++;
+	duckdb_v2_value_handle children[3] = {MakeInt64Value(factory, 0), MakeInt64Value(factory, 9), nullptr};
+	if (duckdb_v2_value_create_bool(factory, false, &children[2], err) != DUCKDB_V2_ERROR_NONE) {
+		duckdb_v2_value_destroy(&children[0]);
+		duckdb_v2_value_destroy(&children[1]);
+		return;
+	}
+	const char *names[3] = {"min", "max", "has_null"};
+	const idx_t names_lengths[3] = {3, 3, 8};
+	duckdb_v2_value_handle bounds = nullptr;
+	auto rc = duckdb_v2_value_create_struct(factory, names, names_lengths, children, 3, &bounds, err);
+	if (rc == DUCKDB_V2_ERROR_NONE) {
+		row_number_stats_probe.set_rc = duckdb_v2_stats_set_value(result, bounds, err);
+	}
+	duckdb_v2_value_destroy(&bounds);
+	for (auto &child : children) {
+		duckdb_v2_value_destroy(&child);
+	}
+}
+
+void RowNumberStatsExecCb(duckdb_v2_data_source_exec_info_handle info, duckdb_v2_context_handle,
+                          duckdb_v2_error_info_handle *err) {
+	row_number_stats_probe.exec_calls++;
+	duckdb_v2_data_chunk_handle chunk = nullptr;
+	duckdb_v2_vector_handle vec = nullptr;
+	if (duckdb_v2_data_source_exec_get_output_chunk(info, &chunk, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_data_chunk_get_vector(chunk, 0, &vec, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	// The scan produces no rows
+	duckdb_v2_vector_set_size(vec, 0, err);
+}
+
 } // namespace
 
 // ===========================================================================
@@ -386,6 +446,65 @@ TEST_CASE("V2 multi-file function: COPY FROM through a multi-file function", "[c
 
 	// A table function that does not exist is refused at registration.
 	REQUIRE(make_copy("mf_copy_missing", "no_such_reader") != DUCKDB_V2_ERROR_NONE);
+}
+
+// ===========================================================================
+// The stats callback of the wrapped function describes the file_row_number virtual column.
+// ===========================================================================
+
+TEST_CASE("V2 multi-file function: statistics of the file_row_number virtual column",
+          "[capi_v2][multi_file_function][statistics]") {
+	EnvFixture fx;
+	auto any = MakeType(fx.factory, DUCKDB_V2_LOGICAL_TYPE_ID_ANY);
+	duckdb_v2_table_function_handle single = nullptr;
+	REQUIRE(TestCreateTable(fx.factory, &single, nullptr) == DUCKDB_V2_ERROR_NONE);
+	std::string_view name = "mf_row_stats_file";
+	REQUIRE(duckdb_v2_table_function_set_name(single, name.data(), name.size(), nullptr) == DUCKDB_V2_ERROR_NONE);
+	duckdb_v2_function_signature_handle sig = nullptr;
+	REQUIRE(duckdb_v2_table_function_get_signature(single, &sig, nullptr) == DUCKDB_V2_ERROR_NONE);
+	std::string_view file_ident = "file";
+	REQUIRE(duckdb_v2_function_signature_add_parameter(sig, file_ident.data(), file_ident.size(), any, nullptr,
+	                                                   DUCKDB_V2_FUNCTION_PARAMETER_KIND_STANDARD,
+	                                                   nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_table_function_set_bind_callback(single, MultiFileRowsBindCb, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_table_function_set_projection_pushdown(single, true, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_table_function_add_virtual_column(single, DUCKDB_V2_TABLE_VIRTUAL_COLUMN_FILE_ROW_NUMBER,
+	                                                    nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_table_function_set_stats_callback(single, RowNumberStatsCb, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_data_source_set_init_global_callback(TestSourceOf(single), MultiFileRowsInitGlobalCb, nullptr) ==
+	        DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_data_source_set_exec_callback(TestSourceOf(single), RowNumberStatsExecCb, nullptr) ==
+	        DUCKDB_V2_ERROR_NONE);
+	REQUIRE(TestRegisterTable(fx.conn, single, nullptr) == DUCKDB_V2_ERROR_NONE);
+	TestDestroyTable(&single);
+	duckdb_v2_logical_type_destroy(&any);
+	std::string message;
+	auto rc = RegisterMultiFile(fx, "read_mf_row_stats", "mf_row_stats_file", message);
+	INFO(message);
+	REQUIRE(rc == DUCKDB_V2_ERROR_NONE);
+
+	auto path = duckdb::TestCreatePath("v2_multi_file_row_stats.txt");
+	{
+		std::ofstream file(path);
+		file << "contents\n";
+	}
+	auto count = [&](const std::string &predicate) {
+		row_number_stats_probe = RowNumberStatsProbe {};
+		return MultiFileQueryI64(fx.conn, "SELECT count(*)::BIGINT FROM read_mf_row_stats('" + path +
+		                                      "', file_row_number = true) WHERE file_row_number " + predicate);
+	};
+	// The bounds rule these predicates out: the file is never scanned
+	REQUIRE(count("> 9") == 0);
+	REQUIRE(row_number_stats_probe.virtual_calls > 0);
+	REQUIRE(row_number_stats_probe.set_rc == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(row_number_stats_probe.exec_calls == 0);
+	REQUIRE(count("< 0") == 0);
+	REQUIRE(row_number_stats_probe.exec_calls == 0);
+	REQUIRE(count("IS NULL") == 0);
+	REQUIRE(row_number_stats_probe.exec_calls == 0);
+	// A predicate the bounds allow is left to the scan
+	REQUIRE(count("> 3") == 0);
+	REQUIRE(row_number_stats_probe.exec_calls > 0);
 }
 
 } // namespace test_capi_v2

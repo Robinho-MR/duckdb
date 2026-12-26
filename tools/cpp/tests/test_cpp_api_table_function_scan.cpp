@@ -978,3 +978,76 @@ TEST_CASE("Stable C++API: table function blocks its scan on tasks", "[cpp_api]")
 		REQUIRE_THROWS_WITH(conn.Execute("SELECT * FROM cpp_tasks(3, 2)").Drain(), Catch::Contains("the task threw"));
 	}
 }
+
+namespace {
+
+std::atomic<idx_t> row_number_stats_calls {0};
+
+// The bounds of the line numbers of the file; the lines themselves are left unknown
+void LinesRowNumberStats(TableFunction::StatsInput &input) {
+	auto column = input.GetColumnIndex();
+	if (!TableFunction::IsVirtualColumn(column)) {
+		return;
+	}
+	if (TableFunction::GetVirtualColumn(column) != TableFunction::VirtualColumn::FILE_ROW_NUMBER) {
+		throw InvalidInputException("asked about another virtual column");
+	}
+	row_number_stats_calls++;
+	auto &bind = input.GetBindData<LinesBind>();
+	auto &factory = input.GetContext().GetFactory();
+	std::vector<std::pair<std::string, Value>> fields;
+	fields.emplace_back("min", Value::Create(factory, int64_t {0}));
+	fields.emplace_back("max", Value::Create(factory, static_cast<int64_t>(bind.lines.size()) - 1));
+	fields.emplace_back("has_null", Value::Create(factory, false));
+	input.GetResultStats().SetValue(Value::CreateStruct(factory, fields));
+}
+
+} // namespace
+
+TEST_CASE("Stable C++API: the stats callback describes the file_row_number virtual column", "[cpp_api]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	auto &factory = conn.GetFactory();
+
+	const auto directory = std::filesystem::temp_directory_path() / "cpp_api_row_number_stats";
+	std::filesystem::create_directories(directory);
+	const auto file = (directory / "a.lines").string();
+	std::ofstream(file) << "a\nb\nc\n";
+
+	auto single = TableFunction::Create(factory);
+	single.SetName("cpp_lines_row_number_stats");
+	single.GetSignature().AddParameter("file", factory.CreateType(LogicalTypeId::ANY));
+	single.SetBindCallback(LinesBindFunction)
+	    .SetInitGlobalCallback(LinesInitGlobal)
+	    .SetExecCallback(LinesExec)
+	    .SetProjectionPushdown(true)
+	    .SetStatsCallback(LinesRowNumberStats)
+	    .AddVirtualColumn(TableFunction::VirtualColumn::FILE_ROW_NUMBER);
+	conn.Register(single);
+	auto multi = MultiFileFunction::Create(factory);
+	multi.SetName("cpp_read_lines_row_number_stats")
+	    .SetSingleFileFunction("cpp_lines_row_number_stats")
+	    .SetReaderType("Lines")
+	    .SetFileExtension("lines");
+	conn.Register(multi);
+
+	auto count = [&](const std::string &predicate) {
+		row_number_stats_calls = 0;
+		lines_exec_calls = 0;
+		return CollectBigints(conn.Execute("SELECT count(*) FROM cpp_read_lines_row_number_stats('" + file +
+		                                   "', file_row_number = true) WHERE file_row_number " + predicate));
+	};
+	// the bounds rule the predicates out: the file is not scanned
+	REQUIRE(count("> 2") == std::vector<int64_t> {0});
+	REQUIRE(row_number_stats_calls > 0);
+	REQUIRE(lines_exec_calls == 0);
+	REQUIRE(count("IS NULL") == std::vector<int64_t> {0});
+	REQUIRE(lines_exec_calls == 0);
+	REQUIRE(count("< 0") == std::vector<int64_t> {0});
+	REQUIRE(lines_exec_calls == 0);
+	// and leave the others to the scan
+	REQUIRE(count("> 0") == std::vector<int64_t> {2});
+	REQUIRE(lines_exec_calls > 0);
+
+	std::filesystem::remove_all(directory);
+}
