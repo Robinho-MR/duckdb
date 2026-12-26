@@ -6,27 +6,48 @@
 namespace duckdb {
 namespace capiv2 {
 
+//! How a handle's calls obtain a transaction, as the context handle it was created with does: the handle outlives it.
+class CV2CodecContext {
+public:
+	explicit CV2CodecContext(CV2Context &context) : client(context.context), locks_client(context.LocksClient()) {
+	}
+
+	//! Runs `fn` with a transaction active on the client.
+	void Run(const std::function<void()> &fn) {
+		if (locks_client) {
+			client.RunFunctionInTransaction(fn);
+		} else {
+			RunInClientTransaction(client, fn);
+		}
+	}
+
+	ClientContext &client;
+	bool locks_client;
+};
+
 //! A decompressor of one codec, with the shared functions it runs. A codec that only decompresses blocks of a known
 //! size has no stream function.
 class CV2FileDecompressor {
 public:
-	CV2FileDecompressor(ClientContext &context_p, string codec_p, shared_ptr<const ScalarFunction> function_p,
+	CV2FileDecompressor(CV2Context &context_p, string codec_p, shared_ptr<const ScalarFunction> function_p,
 	                    string path_p)
 	    : context(context_p), codec(std::move(codec_p)), function(std::move(function_p)), path(std::move(path_p)) {
 		if (function) {
-			executor = make_uniq<FileDecompressionExecutor>(context, *function, path);
+			executor = make_uniq<FileDecompressionExecutor>(context.client, *function, path);
 		}
 	}
 
 	void StartStream() {
 		CheckStream();
-		if (failed) {
-			// a failed decode can leave the state of the codec behind: start over with a new one
-			executor = make_uniq<FileDecompressionExecutor>(context, *function, path);
-			failed = false;
-		}
-		executor->StartStream();
-		started = true;
+		context.Run([&]() {
+			if (failed) {
+				// a failed decode can leave the state of the codec behind: start over with a new one
+				executor = make_uniq<FileDecompressionExecutor>(context.client, *function, path);
+				failed = false;
+			}
+			executor->StartStream();
+			started = true;
+		});
 	}
 
 	idx_t Decode(const_data_ptr_t &in, const_data_ptr_t in_end, data_ptr_t out, idx_t capacity, bool is_last) {
@@ -43,12 +64,14 @@ public:
 		const auto max_input = static_cast<idx_t>(NumericLimits<uint32_t>::Maximum());
 		const auto bounded_end = NumericCast<idx_t>(in_end - in) > max_input ? in + max_input : in_end;
 		const bool bounded_last = is_last && bounded_end == in_end;
+		idx_t written = 0;
 		try {
-			return executor->Decode(in, bounded_end, out, capacity, bounded_last);
+			context.Run([&]() { written = executor->Decode(in, bounded_end, out, capacity, bounded_last); });
 		} catch (...) {
 			failed = true;
 			throw;
 		}
+		return written;
 	}
 
 	bool Finished() const {
@@ -57,19 +80,21 @@ public:
 
 	//! Decompresses one complete block into exactly out_size bytes
 	void DecompressBlock(const_data_ptr_t in, idx_t in_size, data_ptr_t out, idx_t out_size) {
-		if (!block_executor && !block_checked) {
-			block_checked = true;
-			auto sized = FileCompressionFunction::GetSizedDecompress(context, codec);
-			if (sized) {
-				sized_function = std::move(sized);
-				block_executor = make_uniq<BlockDecompressionExecutor>(context, *sized_function);
+		context.Run([&]() {
+			if (!block_executor && !block_checked) {
+				block_checked = true;
+				auto sized = FileCompressionFunction::GetSizedDecompress(context.client, codec);
+				if (sized) {
+					sized_function = std::move(sized);
+					block_executor = make_uniq<BlockDecompressionExecutor>(context.client, *sized_function);
+				}
 			}
-		}
-		if (block_executor) {
-			block_executor->Decompress(in, in_size, out, out_size);
-			return;
-		}
-		DecompressBlockWithStream(in, in_size, out, out_size);
+			if (block_executor) {
+				block_executor->Decompress(in, in_size, out, out_size);
+				return;
+			}
+			DecompressBlockWithStream(in, in_size, out, out_size);
+		});
 	}
 
 private:
@@ -84,7 +109,7 @@ private:
 	//! Runs a stream decoder of its own over the block, so that the stream state is left alone
 	void DecompressBlockWithStream(const_data_ptr_t in, idx_t in_size, data_ptr_t out, idx_t out_size) {
 		D_ASSERT(function);
-		FileDecompressionExecutor block_stream(context, *function, path);
+		FileDecompressionExecutor block_stream(context.client, *function, path);
 		block_stream.StartStream();
 		auto cursor = in;
 		const auto end = in + in_size;
@@ -111,7 +136,7 @@ private:
 		}
 	}
 
-	ClientContext &context;
+	CV2CodecContext context;
 	string codec;
 	shared_ptr<const ScalarFunction> function;
 	string path;
@@ -127,10 +152,11 @@ private:
 //! A frame scanner of one codec, holding the frames of its last scan.
 class CV2FileFrameScanner {
 public:
-	CV2FileFrameScanner(ClientContext &context, shared_ptr<const ScalarFunction> function_p)
-	    : function(std::move(function_p)), executor(context, *function) {
+	CV2FileFrameScanner(CV2Context &context_p, shared_ptr<const ScalarFunction> function_p)
+	    : context(context_p), function(std::move(function_p)), executor(context.client, *function) {
 	}
 
+	CV2CodecContext context;
 	shared_ptr<const ScalarFunction> function;
 	FileFrameScanExecutor executor;
 	vector<FileCompressionFrame> frames;
@@ -140,9 +166,9 @@ public:
 //! does, so that a reader can decompress them in parallel, or single blocks
 class CV2FileCompressor {
 public:
-	CV2FileCompressor(ClientContext &context_p, string codec_p, shared_ptr<const ScalarFunction> function_p)
+	CV2FileCompressor(CV2Context &context_p, string codec_p, shared_ptr<const ScalarFunction> function_p)
 	    : context(context_p), codec(std::move(codec_p)), function(std::move(function_p)),
-	      executor(make_uniq<BlockCompressionExecutor>(context, *function, optional<int32_t>(), true)),
+	      executor(make_uniq<BlockCompressionExecutor>(context.client, *function, optional<int32_t>(), true)),
 	      frame_size(FileCompressionFunction::GetFrameSize(*function)) {
 	}
 
@@ -173,7 +199,7 @@ public:
 		output_size = 0;
 		if (!block_executor) {
 			auto &block_function = level.has_value() ? *level_function : *function;
-			block_executor = make_uniq<BlockCompressionExecutor>(context, block_function, level, false);
+			block_executor = make_uniq<BlockCompressionExecutor>(context.client, block_function, level, false);
 		}
 		single = block_executor->Compress(data, size);
 		output_data = single.GetData();
@@ -182,7 +208,7 @@ public:
 
 	void SetLevel(int32_t new_level) {
 		if (!level_function) {
-			level_function = FileCompressionFunction::GetCompress(context, codec, true);
+			level_function = FileCompressionFunction::GetCompress(context.client, codec, true);
 			if (!level_function) {
 				throw InvalidInputException("The compression '%s' takes no compression level", codec);
 			}
@@ -190,11 +216,11 @@ public:
 		level = new_level;
 		output_data = nullptr;
 		output_size = 0;
-		executor = make_uniq<BlockCompressionExecutor>(context, *level_function, level, true);
+		executor = make_uniq<BlockCompressionExecutor>(context.client, *level_function, level, true);
 		block_executor.reset();
 	}
 
-	ClientContext &context;
+	CV2CodecContext context;
 	string codec;
 	shared_ptr<const ScalarFunction> function;
 	//! The compress function that takes a level, once a level was set
@@ -280,7 +306,8 @@ DUCKDB_V2_ERROR duckdb_v2_file_decompressor_create(duckdb_v2_context_handle cont
 	DUCKDB_CHECK_STR_ARG(compression, compression_length);
 	DUCKDB_CHECK_STR_ARG(path, path_length);
 	return WithErrorHandler(err, [&]() {
-		Convert(context)->WithContext([&](duckdb::ClientContext &client) {
+		auto &context_handle = *Convert(context);
+		context_handle.WithContext([&](duckdb::ClientContext &client) {
 			duckdb::string path_str(path, path_length);
 			auto codec = FindBlockCodec(client, compression, compression_length, false);
 			if (codec.empty()) {
@@ -293,7 +320,8 @@ DUCKDB_V2_ERROR duckdb_v2_file_decompressor_create(duckdb_v2_context_handle cont
 			if (!function && !duckdb::FileCompressionFunction::GetSizedDecompress(client, codec)) {
 				throw duckdb::InvalidInputException("The compression '%s' cannot be decompressed.", codec);
 			}
-			*decompressor = Convert(new CV2FileDecompressor(client, codec, std::move(function), std::move(path_str)));
+			*decompressor =
+			    Convert(new CV2FileDecompressor(context_handle, codec, std::move(function), std::move(path_str)));
 		});
 	});
 }
@@ -366,7 +394,8 @@ DUCKDB_V2_ERROR duckdb_v2_file_frame_scanner_create(duckdb_v2_context_handle con
 	DUCKDB_CHECK_STR_ARG(compression, compression_length);
 	DUCKDB_CHECK_STR_ARG(path, path_length);
 	return WithErrorHandler(err, [&]() {
-		Convert(context)->WithContext([&](duckdb::ClientContext &client) {
+		auto &context_handle = *Convert(context);
+		context_handle.WithContext([&](duckdb::ClientContext &client) {
 			auto codec =
 			    FindCodecOrThrow(client, compression, compression_length, duckdb::string(path, path_length), false);
 			if (codec.empty()) {
@@ -376,7 +405,7 @@ DUCKDB_V2_ERROR duckdb_v2_file_frame_scanner_create(duckdb_v2_context_handle con
 			if (!function) {
 				return;
 			}
-			*scanner = Convert(new CV2FileFrameScanner(client, std::move(function)));
+			*scanner = Convert(new CV2FileFrameScanner(context_handle, std::move(function)));
 		});
 	});
 }
@@ -393,7 +422,9 @@ DUCKDB_V2_ERROR duckdb_v2_file_frame_scanner_scan(duckdb_v2_file_frame_scanner_h
 		CheckInputSize(size);
 		auto &state = *Convert(scanner);
 		state.frames.clear();
-		*recognized = state.executor.Scan(reinterpret_cast<duckdb::const_data_ptr_t>(data), size, state.frames);
+		state.context.Run([&]() {
+			*recognized = state.executor.Scan(reinterpret_cast<duckdb::const_data_ptr_t>(data), size, state.frames);
+		});
 	});
 }
 
@@ -444,7 +475,8 @@ DUCKDB_V2_ERROR duckdb_v2_file_compressor_create(duckdb_v2_context_handle contex
 	DUCKDB_CHECK_STR_ARG(compression, compression_length);
 	DUCKDB_CHECK_STR_ARG(path, path_length);
 	return WithErrorHandler(err, [&]() {
-		Convert(context)->WithContext([&](duckdb::ClientContext &client) {
+		auto &context_handle = *Convert(context);
+		context_handle.WithContext([&](duckdb::ClientContext &client) {
 			auto codec = FindBlockCodec(client, compression, compression_length, true);
 			if (codec.empty()) {
 				codec =
@@ -457,7 +489,7 @@ DUCKDB_V2_ERROR duckdb_v2_file_compressor_create(duckdb_v2_context_handle contex
 			if (!function) {
 				throw duckdb::InvalidInputException("The compression '%s' cannot compress.", codec);
 			}
-			*compressor = Convert(new CV2FileCompressor(client, codec, std::move(function)));
+			*compressor = Convert(new CV2FileCompressor(context_handle, codec, std::move(function)));
 		});
 	});
 }
@@ -468,14 +500,19 @@ DUCKDB_V2_ERROR duckdb_v2_file_compressor_compress(duckdb_v2_file_compressor_han
 	if (!data && size) {
 		return duckdb::capiv2::NullArgumentError(err, __func__, "data");
 	}
-	return WithErrorHandler(
-	    err, [&]() { Convert(compressor)->Compress(reinterpret_cast<duckdb::const_data_ptr_t>(data), size); });
+	return WithErrorHandler(err, [&]() {
+		auto &state = *Convert(compressor);
+		state.context.Run([&]() { state.Compress(reinterpret_cast<duckdb::const_data_ptr_t>(data), size); });
+	});
 }
 
 DUCKDB_V2_ERROR duckdb_v2_file_compressor_set_level(duckdb_v2_file_compressor_handle compressor, int32_t level,
                                                     duckdb_v2_error_info_handle *err) {
 	DUCKDB_CHECK_ARG(compressor);
-	return WithErrorHandler(err, [&]() { Convert(compressor)->SetLevel(level); });
+	return WithErrorHandler(err, [&]() {
+		auto &state = *Convert(compressor);
+		state.context.Run([&]() { state.SetLevel(level); });
+	});
 }
 
 DUCKDB_V2_ERROR duckdb_v2_file_compressor_compress_block(duckdb_v2_file_compressor_handle compressor,
@@ -487,7 +524,8 @@ DUCKDB_V2_ERROR duckdb_v2_file_compressor_compress_block(duckdb_v2_file_compress
 	}
 	return WithErrorHandler(err, [&]() {
 		CheckInputSize(size);
-		Convert(compressor)->CompressBlock(reinterpret_cast<duckdb::const_data_ptr_t>(data), size);
+		auto &state = *Convert(compressor);
+		state.context.Run([&]() { state.CompressBlock(reinterpret_cast<duckdb::const_data_ptr_t>(data), size); });
 	});
 }
 
