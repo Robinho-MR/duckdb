@@ -486,6 +486,85 @@ TEST_CASE("Stable C++API: a multi-file function opens local files with what the 
 	std::filesystem::remove_all(directory);
 }
 
+namespace {
+
+// cpp_bytes_single(file): no rows; reports 100 bytes scanned per file, once, as the bytes since the last report
+struct BytesScan {
+	std::atomic<bool> reported {false};
+};
+
+void BytesBind(TableFunction::BindInput &input) {
+	input.AddResultColumn("v", input.GetContext().GetFactory().ParseType("BIGINT"));
+}
+
+void BytesInitGlobal(TableFunction::InitGlobalInput &input) {
+	input.SetGlobalState<BytesScan>();
+}
+
+void BytesExec(TableFunction::ExecInput &input) {
+	input.GetOutputChunk().GetVector(0).SetSize(0);
+}
+
+void BytesMetrics(TableFunction::MetricsInput &input) {
+	auto scan = input.GetGlobalState<BytesScan>();
+	input.SetMetric("operator.bytes_scanned", scan && !scan->reported.exchange(true) ? 100 : 0);
+}
+
+std::optional<uint64_t> FindScanBytes(const QueryMetricsNode &node) {
+	if (auto bytes = node.GetMetric("operator.bytes_scanned")) {
+		return bytes->Get<uint64_t>();
+	}
+	for (idx_t i = 0; i < node.GetChildCount(); i++) {
+		if (auto bytes = FindScanBytes(node.GetChild(i))) {
+			return bytes;
+		}
+	}
+	return std::nullopt;
+}
+
+} // namespace
+
+TEST_CASE("Stable C++API: the bytes the files of a multi-file scan report are the query's bytes scanned",
+          "[cpp_api]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	auto &factory = conn.GetFactory();
+
+	const auto directory = std::filesystem::temp_directory_path() / "cpp_api_multi_file_bytes_scanned";
+	std::filesystem::create_directories(directory);
+	for (auto name : {"a.bytes", "b.bytes", "c.bytes"}) {
+		std::ofstream((directory / name).string(), std::ios::binary) << "x";
+	}
+
+	auto single = TableFunction::Create(factory);
+	single.SetName("cpp_bytes_single");
+	single.GetSignature().AddParameter("file", factory.CreateType(LogicalTypeId::ANY));
+	single.SetBindCallback(BytesBind)
+	    .SetInitGlobalCallback(BytesInitGlobal)
+	    .SetExecCallback(BytesExec)
+	    .SetMetricsCallback(BytesMetrics);
+	conn.Register(single);
+	auto multi = MultiFileFunction::Create(factory);
+	multi.SetName("cpp_bytes").SetSingleFileFunction("cpp_bytes_single").SetReaderType("Bytes");
+	conn.Register(multi);
+
+	conn.Execute("SET threads = 2").Drain();
+	conn.Execute("SET enable_profiling = 'no_output'").Drain();
+	conn.EnableProfiling();
+	const auto pattern = (directory / "*.bytes").string();
+	conn.Execute("SELECT * FROM cpp_bytes('" + pattern + "')").Drain();
+
+	// The query's total is the sum of what the files reported, as for the built-in readers
+	auto metrics = conn.GetQueryMetrics();
+	auto root = metrics.GetRoot();
+	auto total = root.GetMetric("query.total_bytes_scanned");
+	REQUIRE(total.has_value());
+	REQUIRE(total->Get<uint64_t>() == 300);
+	REQUIRE(FindScanBytes(root) == std::optional<uint64_t>(300));
+
+	std::filesystem::remove_all(directory);
+}
+
 TEST_CASE("Stable C++API: table function virtual column indexes", "[cpp_api]") {
 	REQUIRE_FALSE(TableFunction::IsVirtualColumn(0));
 	REQUIRE_FALSE(TableFunction::IsVirtualColumn(1000));
