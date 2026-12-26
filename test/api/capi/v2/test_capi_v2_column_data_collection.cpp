@@ -244,6 +244,134 @@ TEST_CASE("V2: column_data_collection VARCHAR round-trip", "[capi_v2][column_dat
 	duckdb_v2_column_data_collection_destroy(&cdc);
 }
 #endif
+
+// ===========================================================================
+// Projected scan: only the listed columns, in the listed order.
+// ===========================================================================
+
+namespace {
+
+// A chunk of the given INTEGER/BIGINT columns: column c holds (c + 1) * 10 + row.
+duckdb_v2_data_chunk_handle MakeMixedChunk(duckdb_v2_factory_handle factory,
+                                           const std::vector<DUCKDB_V2_LOGICAL_TYPE_ID> &ids, idx_t rows) {
+	std::vector<duckdb_v2_logical_type_handle> types;
+	for (auto id : ids) {
+		types.push_back(MakeType(factory, id));
+	}
+	duckdb_v2_data_chunk_handle chunk = nullptr;
+	auto rc = duckdb_v2_data_chunk_create(factory, types.data(), types.size(), &chunk, nullptr);
+	for (auto &type : types) {
+		duckdb_v2_logical_type_destroy(&type);
+	}
+	REQUIRE(rc == DUCKDB_V2_ERROR_NONE);
+	for (idx_t c = 0; c < ids.size(); c++) {
+		duckdb_v2_vector_handle vec = nullptr;
+		REQUIRE(duckdb_v2_data_chunk_get_vector(chunk, c, &vec, nullptr) == DUCKDB_V2_ERROR_NONE);
+		REQUIRE(duckdb_v2_vector_set_size(vec, rows, nullptr) == DUCKDB_V2_ERROR_NONE);
+		void *raw = nullptr;
+		REQUIRE(duckdb_v2_vector_get_data_mutable(vec, &raw, nullptr) == DUCKDB_V2_ERROR_NONE);
+		for (idx_t r = 0; r < rows; r++) {
+			const auto value = static_cast<int64_t>((c + 1) * 10 + r);
+			if (ids[c] == DUCKDB_V2_LOGICAL_TYPE_ID_BIGINT) {
+				static_cast<int64_t *>(raw)[r] = value;
+			} else {
+				static_cast<int32_t *>(raw)[r] = static_cast<int32_t>(value);
+			}
+		}
+	}
+	return chunk;
+}
+
+// Reads row `row` of column `col` of a scanned INTEGER or BIGINT chunk.
+int64_t ReadMixed(duckdb_v2_data_chunk_handle chunk, idx_t col, DUCKDB_V2_LOGICAL_TYPE_ID id, idx_t row) {
+	duckdb_v2_vector_handle vec = nullptr;
+	REQUIRE(duckdb_v2_data_chunk_get_vector(chunk, col, &vec, nullptr) == DUCKDB_V2_ERROR_NONE);
+	duckdb_v2_vector_view view {};
+	REQUIRE(duckdb_v2_vector_get_view(vec, &view, nullptr) == DUCKDB_V2_ERROR_NONE);
+	const auto idx = SelAt(view.sel, row);
+	if (id == DUCKDB_V2_LOGICAL_TYPE_ID_BIGINT) {
+		return static_cast<const int64_t *>(view.data)[idx];
+	}
+	return static_cast<const int32_t *>(view.data)[idx];
+}
+
+} // namespace
+
+TEST_CASE("V2: column_data_collection projected scan", "[capi_v2][column_data_collection]") {
+	EnvFixture fx;
+	const std::vector<DUCKDB_V2_LOGICAL_TYPE_ID> all = {
+	    DUCKDB_V2_LOGICAL_TYPE_ID_INTEGER, DUCKDB_V2_LOGICAL_TYPE_ID_BIGINT, DUCKDB_V2_LOGICAL_TYPE_ID_INTEGER};
+	std::vector<duckdb_v2_logical_type_handle> types;
+	for (auto id : all) {
+		types.push_back(MakeType(fx.factory, id));
+	}
+	duckdb_v2_column_data_collection_handle cdc = nullptr;
+	REQUIRE(duckdb_v2_column_data_collection_create(fx.factory, types.data(), types.size(), &cdc, nullptr) ==
+	        DUCKDB_V2_ERROR_NONE);
+	for (auto &type : types) {
+		duckdb_v2_logical_type_destroy(&type);
+	}
+	auto input = MakeMixedChunk(fx.factory, all, 3);
+	duckdb_v2_column_data_collection_append_state_handle st = nullptr;
+	REQUIRE(duckdb_v2_column_data_collection_append_state_create(cdc, &st, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_column_data_collection_append(cdc, st, input, nullptr) == DUCKDB_V2_ERROR_NONE);
+	duckdb_v2_column_data_collection_append_state_destroy(&st);
+	duckdb_v2_data_chunk_destroy(&input);
+
+	// columns 2 and 1, in that order, and column 1 again
+	const idx_t column_ids[] = {2, 1, 1};
+	duckdb_v2_column_data_collection_shared_scan_state_handle shared = nullptr;
+	REQUIRE(duckdb_v2_column_data_collection_shared_scan_state_create_projected(cdc, column_ids, 3, &shared, nullptr) ==
+	        DUCKDB_V2_ERROR_NONE);
+	REQUIRE(shared != nullptr);
+	duckdb_v2_column_data_collection_worker_scan_state_handle worker = nullptr;
+	REQUIRE(duckdb_v2_column_data_collection_worker_scan_state_create(cdc, &worker, nullptr) == DUCKDB_V2_ERROR_NONE);
+
+	// a chunk of every column does not match the projection
+	auto full_chunk = MakeMixedChunk(fx.factory, all, 0);
+	bool did_produce = true;
+	REQUIRE(duckdb_v2_column_data_collection_scan(cdc, shared, worker, full_chunk, &did_produce, nullptr) ==
+	        DUCKDB_V2_ERROR_INPUT_INVALID);
+	duckdb_v2_data_chunk_destroy(&full_chunk);
+
+	const std::vector<DUCKDB_V2_LOGICAL_TYPE_ID> projected = {
+	    DUCKDB_V2_LOGICAL_TYPE_ID_INTEGER, DUCKDB_V2_LOGICAL_TYPE_ID_BIGINT, DUCKDB_V2_LOGICAL_TYPE_ID_BIGINT};
+	auto chunk = MakeMixedChunk(fx.factory, projected, 0);
+	REQUIRE(duckdb_v2_column_data_collection_scan(cdc, shared, worker, chunk, &did_produce, nullptr) ==
+	        DUCKDB_V2_ERROR_NONE);
+	REQUIRE(did_produce);
+	idx_t size = 0;
+	REQUIRE(duckdb_v2_data_chunk_get_size(chunk, &size, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(size == 3);
+	for (idx_t r = 0; r < 3; r++) {
+		REQUIRE(ReadMixed(chunk, 0, projected[0], r) == static_cast<int64_t>(30 + r));
+		REQUIRE(ReadMixed(chunk, 1, projected[1], r) == static_cast<int64_t>(20 + r));
+		REQUIRE(ReadMixed(chunk, 2, projected[2], r) == static_cast<int64_t>(20 + r));
+	}
+	REQUIRE(duckdb_v2_column_data_collection_scan(cdc, shared, worker, chunk, &did_produce, nullptr) ==
+	        DUCKDB_V2_ERROR_NONE);
+	REQUIRE(!did_produce);
+	duckdb_v2_data_chunk_destroy(&chunk);
+	duckdb_v2_column_data_collection_worker_scan_state_destroy(&worker);
+	duckdb_v2_column_data_collection_shared_scan_state_destroy(&shared);
+
+	// an empty projection and an id past the last column are refused, and leave the out state null
+	REQUIRE(duckdb_v2_column_data_collection_shared_scan_state_create_projected(cdc, column_ids, 0, &shared, nullptr) ==
+	        DUCKDB_V2_ERROR_INPUT_INVALID);
+	REQUIRE(shared == nullptr);
+	const idx_t out_of_range[] = {0, 3};
+	duckdb_v2_error_info_handle err = nullptr;
+	REQUIRE(duckdb_v2_column_data_collection_shared_scan_state_create_projected(cdc, out_of_range, 2, &shared, &err) ==
+	        DUCKDB_V2_ERROR_INPUT_INVALID);
+	REQUIRE(shared == nullptr);
+	REQUIRE(err != nullptr);
+	duckdb_v2_error_info_destroy(&err);
+	REQUIRE(duckdb_v2_column_data_collection_shared_scan_state_create_projected(nullptr, column_ids, 1, &shared,
+	                                                                            nullptr) != DUCKDB_V2_ERROR_NONE);
+
+	duckdb_v2_column_data_collection_destroy(&cdc);
+}
+
 // ===========================================================================
 // Combine
 // ===========================================================================

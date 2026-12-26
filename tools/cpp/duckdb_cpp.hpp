@@ -3433,6 +3433,10 @@ public:
 	/// gets its own `CreateWorkerScanState`.
 	auto CreateSharedScanState() const -> SharedScanState;
 
+	/// Starts a scan that reads only the columns in `column_ids`, in that order. The chunk given to `Scan` has those
+	/// columns' types. An empty list, or an id that is not one of the collection's columns, throws.
+	auto CreateSharedScanState(const std::vector<idx_t> &column_ids) const -> SharedScanState;
+
 	/// Per-thread state for a scan started with `CreateSharedScanState`.
 	auto CreateWorkerScanState() const -> WorkerScanState;
 

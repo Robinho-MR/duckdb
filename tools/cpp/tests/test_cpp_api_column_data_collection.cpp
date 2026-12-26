@@ -153,6 +153,61 @@ TEST_CASE("Stable C++API: ColumnDataCollection scan refuses a mismatching chunk"
 	REQUIRE_THROWS_MATCHES(collection.Scan(shared, worker, wrong_chunk), Exception,
 	                       HasErrorCode(DUCKDB_V2_ERROR_INPUT_INVALID));
 }
+
+TEST_CASE("Stable C++API: ColumnDataCollection scans a projection", "[cpp_api]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	auto &factory = conn.GetFactory();
+
+	std::vector<LogicalType> types;
+	types.push_back(factory.ParseType("INTEGER"));
+	types.push_back(factory.ParseType("VARCHAR"));
+	types.push_back(factory.ParseType("BIGINT"));
+	ColumnDataCollection collection(factory, types);
+	{
+		DataChunk input(factory, types);
+		auto a = input.GetVector(0);
+		auto c = input.GetVector(2);
+		a.SetSize(2);
+		input.GetVector(1).SetSize(2);
+		c.SetSize(2);
+		for (idx_t i = 0; i < 2; i++) {
+			a.GetDataMutable<int32_t>()[i] = int32_t(i + 1);
+			c.GetDataMutable<int64_t>()[i] = int64_t(i + 100);
+		}
+		input.GetVector(1).SetNull(0);
+		input.GetVector(1).SetNull(1);
+		collection.Append(input);
+	}
+
+	// the BIGINT column, then the INTEGER one: the VARCHAR column is not read
+	auto shared = collection.CreateSharedScanState({2, 0});
+	auto worker = collection.CreateWorkerScanState();
+	std::vector<LogicalType> projected_types;
+	projected_types.push_back(factory.ParseType("BIGINT"));
+	projected_types.push_back(factory.ParseType("INTEGER"));
+	DataChunk chunk(factory, projected_types);
+	REQUIRE(collection.Scan(shared, worker, chunk));
+	REQUIRE(chunk.GetRowCount() == 2);
+	auto first = chunk.GetVector(0).GetView();
+	auto second = chunk.GetVector(1).GetView();
+	for (idx_t i = 0; i < 2; i++) {
+		REQUIRE(first.Data<int64_t>()[first.SelAt(i)] == int64_t(i + 100));
+		REQUIRE(second.Data<int32_t>()[second.SelAt(i)] == int32_t(i + 1));
+	}
+	REQUIRE_FALSE(collection.Scan(shared, worker, chunk));
+
+	// a chunk of every column does not match the projection
+	auto other_shared = collection.CreateSharedScanState({2, 0});
+	DataChunk full_chunk(factory, types);
+	REQUIRE_THROWS_MATCHES(collection.Scan(other_shared, worker, full_chunk), Exception,
+	                       HasErrorCode(DUCKDB_V2_ERROR_INPUT_INVALID));
+	REQUIRE_THROWS_MATCHES(collection.CreateSharedScanState(std::vector<idx_t> {}), Exception,
+	                       HasErrorCode(DUCKDB_V2_ERROR_INPUT_INVALID));
+	REQUIRE_THROWS_MATCHES(collection.CreateSharedScanState({3}), Exception,
+	                       HasErrorCode(DUCKDB_V2_ERROR_INPUT_INVALID));
+}
+
 TEST_CASE("Stable C++API: DataChunk::Copy outlives the scan", "[cpp_api]") {
 	auto db = Instance(":memory:");
 	auto conn = db.Connect();
