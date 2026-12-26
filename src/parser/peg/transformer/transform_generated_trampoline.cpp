@@ -4892,33 +4892,40 @@ static const TransformFramePlan FRAME_PLAN_ExternalResourceCreateClause = {
     FRAME_CHILDREN_ExternalResourceCreateClause, 2, 2, false, 0, {}};
 static const TransformChildPlan FRAME_CHILDREN_InsertStatement[] = {{PEGRuleId::ReturningClause,
                                                                      TransformChildKind::OPTIONAL,
-                                                                     10,
-                                                                     7,
+                                                                     11,
+                                                                     8,
                                                                      false,
                                                                      {0, TRANSFORM_PATH_END, 0},
                                                                      {0, TRANSFORM_PATH_END, 0}},
                                                                     {PEGRuleId::OnConflictClause,
                                                                      TransformChildKind::OPTIONAL,
-                                                                     9,
-                                                                     6,
+                                                                     10,
+                                                                     7,
                                                                      false,
                                                                      {0, TRANSFORM_PATH_END, 0},
                                                                      {0, TRANSFORM_PATH_END, 0}},
                                                                     {PEGRuleId::InsertValues,
                                                                      TransformChildKind::REQUIRED,
-                                                                     8,
-                                                                     5,
+                                                                     9,
+                                                                     6,
                                                                      false,
                                                                      {0, TRANSFORM_PATH_END, 0},
                                                                      {0, TRANSFORM_PATH_END, 0}},
                                                                     {PEGRuleId::InsertColumnList,
+                                                                     TransformChildKind::OPTIONAL,
+                                                                     7,
+                                                                     5,
+                                                                     false,
+                                                                     {0, TRANSFORM_PATH_END, 0},
+                                                                     {0, TRANSFORM_PATH_END, 0}},
+                                                                    {PEGRuleId::ByNameOrPosition,
                                                                      TransformChildKind::OPTIONAL,
                                                                      6,
                                                                      4,
                                                                      false,
                                                                      {0, TRANSFORM_PATH_END, 0},
                                                                      {0, TRANSFORM_PATH_END, 0}},
-                                                                    {PEGRuleId::ByNameOrPosition,
+                                                                    {PEGRuleId::InsertOverwriteClause,
                                                                      TransformChildKind::OPTIONAL,
                                                                      5,
                                                                      3,
@@ -4946,7 +4953,7 @@ static const TransformChildPlan FRAME_CHILDREN_InsertStatement[] = {{PEGRuleId::
                                                                      false,
                                                                      {0, TRANSFORM_PATH_END, 0},
                                                                      {0, TRANSFORM_PATH_END, 0}}};
-static const TransformFramePlan FRAME_PLAN_InsertStatement = {FRAME_CHILDREN_InsertStatement, 8, 8, false, 0, {}};
+static const TransformFramePlan FRAME_PLAN_InsertStatement = {FRAME_CHILDREN_InsertStatement, 9, 9, false, 0, {}};
 static const TransformChildPlan FRAME_CHILDREN_InsertByNameOrder[] = {{PEGRuleId::InsertByName,
                                                                        TransformChildKind::REQUIRED,
                                                                        1,
@@ -4979,6 +4986,40 @@ static const TransformChildPlan FRAME_CHILDREN_InsertTarget[] = {{PEGRuleId::Ins
                                                                   {0, TRANSFORM_PATH_END, 0},
                                                                   {0, TRANSFORM_PATH_END, 0}}};
 static const TransformFramePlan FRAME_PLAN_InsertTarget = {FRAME_CHILDREN_InsertTarget, 2, 2, false, 0, {}};
+static const TransformChildPlan FRAME_CHILDREN_InsertOverwriteClause[] = {{PEGRuleId::InsertPartitionClause,
+                                                                           TransformChildKind::OPTIONAL,
+                                                                           1,
+                                                                           0,
+                                                                           false,
+                                                                           {0, TRANSFORM_PATH_END, 0},
+                                                                           {0, TRANSFORM_PATH_END, 0}}};
+static const TransformFramePlan FRAME_PLAN_InsertOverwriteClause = {
+    FRAME_CHILDREN_InsertOverwriteClause, 1, 1, false, 0, {}};
+static const TransformChildPlan FRAME_CHILDREN_InsertPartitionClause[] = {{PEGRuleId::InsertPartitionEntry,
+                                                                           TransformChildKind::LIST,
+                                                                           1,
+                                                                           0,
+                                                                           false,
+                                                                           {1, TRANSFORM_PATH_END, 0},
+                                                                           {0, TRANSFORM_PATH_END, 0}}};
+static const TransformFramePlan FRAME_PLAN_InsertPartitionClause = {
+    FRAME_CHILDREN_InsertPartitionClause, 1, 1, true, 0, {}};
+static const TransformChildPlan FRAME_CHILDREN_InsertPartitionEntry[] = {{PEGRuleId::InsertPartitionValue,
+                                                                          TransformChildKind::OPTIONAL,
+                                                                          1,
+                                                                          1,
+                                                                          false,
+                                                                          {0, TRANSFORM_PATH_END, 0},
+                                                                          {0, TRANSFORM_PATH_END, 0}},
+                                                                         {PEGRuleId::ColId,
+                                                                          TransformChildKind::REQUIRED,
+                                                                          0,
+                                                                          0,
+                                                                          false,
+                                                                          {0, TRANSFORM_PATH_END, 0},
+                                                                          {0, TRANSFORM_PATH_END, 0}}};
+static const TransformFramePlan FRAME_PLAN_InsertPartitionEntry = {
+    FRAME_CHILDREN_InsertPartitionEntry, 2, 2, false, 0, {}};
 static const TransformChildPlan FRAME_CHILDREN_OnConflictClause[] = {{PEGRuleId::OnConflictAction,
                                                                       TransformChildKind::REQUIRED,
                                                                       3,
@@ -8991,6 +9032,14 @@ static const TransformFrameOps GENERATED_FRAME_OPS[] = {
      &PEGTransformerFactory::FinalizeInsertTargetTrampoline, &FRAME_PLAN_InsertTarget},
     {"InsertAlias", &PEGTransformerFactory::InitializePlannedTrampoline,
      &PEGTransformerFactory::FinalizeInsertAliasTrampoline, &FRAME_PLAN_Leaf},
+    {"InsertOverwriteClause", &PEGTransformerFactory::InitializePlannedTrampoline,
+     &PEGTransformerFactory::FinalizeInsertOverwriteClauseTrampoline, &FRAME_PLAN_InsertOverwriteClause},
+    {"InsertPartitionClause", &PEGTransformerFactory::InitializePlannedTrampoline,
+     &PEGTransformerFactory::FinalizeInsertPartitionClauseTrampoline, &FRAME_PLAN_InsertPartitionClause},
+    {"InsertPartitionEntry", &PEGTransformerFactory::InitializePlannedTrampoline,
+     &PEGTransformerFactory::FinalizeInsertPartitionEntryTrampoline, &FRAME_PLAN_InsertPartitionEntry},
+    {"InsertPartitionValue", &PEGTransformerFactory::InitializePlannedTrampoline,
+     &PEGTransformerFactory::FinalizePassthroughTrampoline, &FRAME_PLAN_AndExpression},
     {"ColumnList", &PEGTransformerFactory::InitializePlannedTrampoline,
      &PEGTransformerFactory::FinalizeColumnListTrampoline, &FRAME_PLAN_ColumnList},
     {"InsertColumnList", &PEGTransformerFactory::InitializePlannedTrampoline,
@@ -17041,30 +17090,34 @@ PEGTransformerFactory::FinalizeInsertStatementTrampoline(PEGTransformer &transfo
 		or_action = process.TakeResult<OnConflictAction>(1);
 	}
 	auto insert_target = process.TakeResult<unique_ptr<BaseTableRef>>(2);
-	optional<InsertColumnOrder> by_name_or_position {};
+	optional<unique_ptr<InsertOverwriteInfo>> insert_overwrite_clause {};
 	if (process.child_results[3]) {
-		by_name_or_position = process.TakeResult<InsertColumnOrder>(3);
+		insert_overwrite_clause = process.TakeResult<unique_ptr<InsertOverwriteInfo>>(3);
+	}
+	optional<InsertColumnOrder> by_name_or_position {};
+	if (process.child_results[4]) {
+		by_name_or_position = process.TakeResult<InsertColumnOrder>(4);
 	}
 	optional<vector<string>> insert_column_list {};
-	if (process.child_results[4]) {
-		insert_column_list = process.TakeResult<vector<string>>(4);
+	if (process.child_results[5]) {
+		insert_column_list = process.TakeResult<vector<string>>(5);
 	}
 	bool has_result {};
-	auto &has_result_opt = list_pr.GetChild(7).Cast<OptionalParseResult>();
+	auto &has_result_opt = list_pr.GetChild(8).Cast<OptionalParseResult>();
 	has_result = has_result_opt.HasResult();
-	auto insert_values = process.TakeResult<InsertValues>(5);
+	auto insert_values = process.TakeResult<InsertValues>(6);
 	optional<unique_ptr<OnConflictInfo>> on_conflict_clause {};
-	if (process.child_results[6]) {
-		on_conflict_clause = process.TakeResult<unique_ptr<OnConflictInfo>>(6);
+	if (process.child_results[7]) {
+		on_conflict_clause = process.TakeResult<unique_ptr<OnConflictInfo>>(7);
 	}
 	optional<vector<unique_ptr<ParsedExpression>>> returning_clause {};
-	if (process.child_results[7]) {
-		returning_clause = process.TakeResult<vector<unique_ptr<ParsedExpression>>>(7);
+	if (process.child_results[8]) {
+		returning_clause = process.TakeResult<vector<unique_ptr<ParsedExpression>>>(8);
 	}
-	auto result =
-	    TransformInsertStatement(transformer, std::move(with_clause), or_action, std::move(insert_target),
-	                             by_name_or_position, insert_column_list, has_result, std::move(insert_values),
-	                             std::move(on_conflict_clause), std::move(returning_clause));
+	auto result = TransformInsertStatement(transformer, std::move(with_clause), or_action, std::move(insert_target),
+	                                       std::move(insert_overwrite_clause), by_name_or_position, insert_column_list,
+	                                       has_result, std::move(insert_values), std::move(on_conflict_clause),
+	                                       std::move(returning_clause));
 	return transformer.MakeResult<unique_ptr<SQLStatement>>(std::move(result));
 }
 
@@ -17115,6 +17168,43 @@ PEGTransformerFactory::FinalizeInsertAliasTrampoline(PEGTransformer &transformer
 }
 
 arena_ptr<TransformResultValue>
+PEGTransformerFactory::FinalizeInsertOverwriteClauseTrampoline(PEGTransformer &transformer,
+                                                               GeneratedTransformProcess &process) {
+	optional<vector<pair<Identifier, unique_ptr<ParsedExpression>>>> insert_partition_clause {};
+	if (process.child_results[0]) {
+		insert_partition_clause = process.TakeResult<vector<pair<Identifier, unique_ptr<ParsedExpression>>>>(0);
+	}
+	auto result = TransformInsertOverwriteClause(transformer, std::move(insert_partition_clause));
+	return transformer.MakeResult<unique_ptr<InsertOverwriteInfo>>(std::move(result));
+}
+
+arena_ptr<TransformResultValue>
+PEGTransformerFactory::FinalizeInsertPartitionClauseTrampoline(PEGTransformer &transformer,
+                                                               GeneratedTransformProcess &process) {
+	auto &list_pr = process.parse_result.Cast<ListParseResult>();
+	auto dynamic_child_count = CountParseResultsFromList(ExtractResultFromParens(list_pr.GetChild(1)));
+	vector<pair<Identifier, unique_ptr<ParsedExpression>>> insert_partition_entry;
+	insert_partition_entry.reserve(dynamic_child_count);
+	for (idx_t i = 0; i < 0 + dynamic_child_count; i++) {
+		insert_partition_entry.push_back(process.TakeResult<pair<Identifier, unique_ptr<ParsedExpression>>>(i));
+	}
+	auto result = TransformInsertPartitionClause(transformer, std::move(insert_partition_entry));
+	return transformer.MakeResult<vector<pair<Identifier, unique_ptr<ParsedExpression>>>>(std::move(result));
+}
+
+arena_ptr<TransformResultValue>
+PEGTransformerFactory::FinalizeInsertPartitionEntryTrampoline(PEGTransformer &transformer,
+                                                              GeneratedTransformProcess &process) {
+	auto col_id = process.TakeResult<Identifier>(0);
+	optional<unique_ptr<ParsedExpression>> insert_partition_value {};
+	if (process.child_results[1]) {
+		insert_partition_value = process.TakeResult<unique_ptr<ParsedExpression>>(1);
+	}
+	auto result = TransformInsertPartitionEntry(transformer, col_id, std::move(insert_partition_value));
+	return transformer.MakeResult<pair<Identifier, unique_ptr<ParsedExpression>>>(std::move(result));
+}
+
+arena_ptr<TransformResultValue>
 PEGTransformerFactory::FinalizeColumnListTrampoline(PEGTransformer &transformer, GeneratedTransformProcess &process) {
 	auto &list_pr = process.parse_result.Cast<ListParseResult>();
 	auto dynamic_child_count = CountParseResultsFromList(list_pr.GetChild(0));
@@ -17157,7 +17247,7 @@ PEGTransformerFactory::FinalizeOnConflictClauseTrampoline(PEGTransformer &transf
 	if (process.child_results[0]) {
 		on_conflict_target = process.TakeResult<OnConflictExpressionTarget>(0);
 	}
-	auto on_conflict_action = process.TakeResult<unique_ptr<OnConflictInfo>>(1);
+	auto on_conflict_action = process.TakeResult<unique_ptr<InsertOverwriteInfo>>(1);
 	auto result = TransformOnConflictClause(transformer, std::move(on_conflict_target), std::move(on_conflict_action));
 	return transformer.MakeResult<unique_ptr<OnConflictInfo>>(std::move(result));
 }
@@ -17191,14 +17281,14 @@ PEGTransformerFactory::FinalizeOnConflictUpdateTrampoline(PEGTransformer &transf
 		where_clause = process.TakeResult<unique_ptr<ParsedExpression>>(1);
 	}
 	auto result = TransformOnConflictUpdate(transformer, std::move(update_set_clause_list), std::move(where_clause));
-	return transformer.MakeResult<unique_ptr<OnConflictInfo>>(std::move(result));
+	return transformer.MakeResult<unique_ptr<InsertOverwriteInfo>>(std::move(result));
 }
 
 arena_ptr<TransformResultValue>
 PEGTransformerFactory::FinalizeOnConflictNothingTrampoline(PEGTransformer &transformer,
                                                            GeneratedTransformProcess &process) {
 	auto result = TransformOnConflictNothing(transformer);
-	return transformer.MakeResult<unique_ptr<OnConflictInfo>>(std::move(result));
+	return transformer.MakeResult<unique_ptr<InsertOverwriteInfo>>(std::move(result));
 }
 
 arena_ptr<TransformResultValue>

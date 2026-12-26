@@ -90,6 +90,10 @@ static LogicalPlanSQLExportResult ExportInsertNode(LogicalInsert &op, LogicalPla
 		return LogicalPlanSQLExportResult::Failure(
 		    {UnsupportedDML(path, "insert_on_conflict", "INSERT ... ON CONFLICT cannot be exported")});
 	}
+	if (op.is_overwrite) {
+		return LogicalPlanSQLExportResult::Failure(
+		    {UnsupportedDML(path, "insert_overwrite", "INSERT ... OVERWRITE cannot be exported")});
+	}
 	if (op.children.size() != 1) {
 		return LogicalPlanSQLExportResult::Failure(
 		    {UnsupportedDML(path, "dml_source", "INSERT without a source relation cannot be exported")});

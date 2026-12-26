@@ -11427,6 +11427,11 @@ auto VirtualCatalog::SetTimeTravel(bool supported) & -> VirtualCatalog & {
 	return *this;
 }
 
+auto VirtualCatalog::SetInsertOverwrite(bool supported) & -> VirtualCatalog & {
+	CheckedAPICall(duckdb_v2_vcatalog_set_insert_overwrite, handle(), supported);
+	return *this;
+}
+
 auto VirtualCatalog::SetNestedSchemas(bool supported) & -> VirtualCatalog & {
 	CheckedAPICall(duckdb_v2_vcatalog_set_nested_schemas, handle(), supported);
 	return *this;
@@ -12635,6 +12640,63 @@ auto ModifyPlanInput::SetOrderBy(std::string_view order_by) -> void {
 auto ModifyPlanInput::SetInlineRowLimit(idx_t limit) -> void {
 	CheckedAPICall(duckdb_v2_vcatalog_table_modify_plan_set_inline_row_limit,
 	               static_cast<duckdb_v2_vcatalog_table_modify_plan_info_handle>(info), limit);
+}
+
+// The PARTITION clause of an INSERT ... OVERWRITE, read with the getters of a plan or a begin info.
+template <class INFO, class COUNT, class ENTRY, class VALUE>
+static auto ReadOverwriteEntries(INFO info, COUNT get_count, ENTRY get_entry, VALUE get_value)
+    -> std::vector<OverwriteEntry> {
+	idx_t count = 0;
+	CheckedAPICall(get_count, info, &count);
+	std::vector<OverwriteEntry> result;
+	for (idx_t i = 0; i < count; i++) {
+		const char *name = nullptr;
+		idx_t name_length = 0;
+		bool is_column = false;
+		idx_t column = 0;
+		bool has_value = false;
+		CheckedAPICall(get_entry, info, i, &name, &name_length, &is_column, &column, &has_value);
+		OverwriteEntry entry;
+		entry.name = std::string(name, name_length);
+		if (is_column) {
+			entry.column = column;
+		}
+		if (has_value) {
+			duckdb_v2_value_handle value = nullptr;
+			CheckedAPICall(get_value, info, i, &value);
+			entry.value = detail::HandleFactory::Make<Value>(value);
+		}
+		result.push_back(std::move(entry));
+	}
+	return result;
+}
+
+auto ModifyPlanInput::IsOverwrite() const -> bool {
+	bool is_overwrite = false;
+	CheckedAPICall(duckdb_v2_vcatalog_table_modify_plan_is_overwrite,
+	               static_cast<duckdb_v2_vcatalog_table_modify_plan_info_handle>(info), &is_overwrite);
+	return is_overwrite;
+}
+
+auto ModifyPlanInput::GetOverwriteEntries() const -> std::vector<OverwriteEntry> {
+	return ReadOverwriteEntries(static_cast<duckdb_v2_vcatalog_table_modify_plan_info_handle>(info),
+	                            duckdb_v2_vcatalog_table_modify_plan_get_overwrite_entry_count,
+	                            duckdb_v2_vcatalog_table_modify_plan_get_overwrite_entry,
+	                            duckdb_v2_vcatalog_table_modify_plan_get_overwrite_value);
+}
+
+auto VirtualTableEntry::ModifyBeginInput::IsOverwrite() const -> bool {
+	bool is_overwrite = false;
+	CheckedAPICall(duckdb_v2_vcatalog_table_modify_begin_is_overwrite,
+	               static_cast<duckdb_v2_vcatalog_table_modify_begin_info_handle>(info), &is_overwrite);
+	return is_overwrite;
+}
+
+auto VirtualTableEntry::ModifyBeginInput::GetOverwriteEntries() const -> std::vector<OverwriteEntry> {
+	return ReadOverwriteEntries(static_cast<duckdb_v2_vcatalog_table_modify_begin_info_handle>(info),
+	                            duckdb_v2_vcatalog_table_modify_begin_get_overwrite_entry_count,
+	                            duckdb_v2_vcatalog_table_modify_begin_get_overwrite_entry,
+	                            duckdb_v2_vcatalog_table_modify_begin_get_overwrite_value);
 }
 
 auto ModifyPlanInput::GetTableName() const -> std::string_view {

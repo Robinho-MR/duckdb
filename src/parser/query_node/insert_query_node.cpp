@@ -12,6 +12,53 @@ InsertQueryNode::InsertQueryNode()
       column_order(InsertColumnOrder::INSERT_BY_POSITION) {
 }
 
+InsertOverwriteInfo::InsertOverwriteInfo() {
+}
+
+unique_ptr<InsertOverwriteInfo> InsertOverwriteInfo::Copy() const {
+	auto result = make_uniq<InsertOverwriteInfo>();
+	result->partition_columns = partition_columns;
+	for (auto &value : partition_values) {
+		result->partition_values.push_back(value ? value->Copy() : nullptr);
+	}
+	return result;
+}
+
+bool InsertOverwriteInfo::Equals(const unique_ptr<InsertOverwriteInfo> &left,
+                                 const unique_ptr<InsertOverwriteInfo> &right) {
+	if (!left || !right) {
+		return !left && !right;
+	}
+	if (left->partition_columns != right->partition_columns ||
+	    left->partition_values.size() != right->partition_values.size()) {
+		return false;
+	}
+	for (idx_t i = 0; i < left->partition_values.size(); i++) {
+		if (!ParsedExpression::Equals(left->partition_values[i], right->partition_values[i])) {
+			return false;
+		}
+	}
+	return true;
+}
+
+string InsertOverwriteInfo::ToString() const {
+	string result = "OVERWRITE";
+	if (partition_columns.empty()) {
+		return result;
+	}
+	result += " PARTITION (";
+	for (idx_t i = 0; i < partition_columns.size(); i++) {
+		if (i > 0) {
+			result += ", ";
+		}
+		result += SQLIdentifier(partition_columns[i]);
+		if (i < partition_values.size() && partition_values[i]) {
+			result += " = " + partition_values[i]->ToString();
+		}
+	}
+	return result + ")";
+}
+
 string InsertQueryNode::ToString() const {
 	bool or_replace_shorthand_set = false;
 	string result;
@@ -27,6 +74,9 @@ string InsertQueryNode::ToString() const {
 	// Write the (optional) alias of the insert target
 	if (table_ref && !table_ref->alias.empty()) {
 		result += StringUtil::Format(" AS %s", SQLIdentifier(table_ref->alias));
+	}
+	if (overwrite) {
+		result += " " + overwrite->ToString();
 	}
 	if (column_order == InsertColumnOrder::INSERT_BY_NAME) {
 		result += " BY NAME";
@@ -137,6 +187,9 @@ bool InsertQueryNode::Equals(const QueryNode *other_p) const {
 	if (!OnConflictInfo::Equals(on_conflict_info, other.on_conflict_info)) {
 		return false;
 	}
+	if (!InsertOverwriteInfo::Equals(overwrite, other.overwrite)) {
+		return false;
+	}
 	if (returning_list.size() != other.returning_list.size()) {
 		return false;
 	}
@@ -165,6 +218,9 @@ unique_ptr<QueryNode> InsertQueryNode::Copy() const {
 	}
 	if (on_conflict_info) {
 		result->on_conflict_info = on_conflict_info->Copy();
+	}
+	if (overwrite) {
+		result->overwrite = overwrite->Copy();
 	}
 	CopyProperties(*result);
 	return std::move(result);

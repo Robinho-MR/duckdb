@@ -46,6 +46,23 @@ struct BoundOnConflictInfo {
 	bool update_is_del_and_insert;
 };
 
+//! One entry of the PARTITION clause of INSERT ... OVERWRITE
+struct BoundInsertOverwriteEntry {
+	BoundInsertOverwriteEntry();
+
+	//! The name as written
+	Identifier name;
+	//! The table column the name refers to, or an invalid index when it names no column
+	LogicalIndex column;
+	//! Whether the entry gives a static value
+	bool has_value;
+	//! The static value, in the type it was bound in
+	Value value;
+
+	void Serialize(Serializer &serializer) const;
+	static BoundInsertOverwriteEntry Deserialize(Deserializer &deserializer);
+};
+
 //! LogicalInsert represents an insertion of data into a base table
 class LogicalInsert : public LogicalOperator {
 public:
@@ -72,6 +89,10 @@ public:
 	vector<unique_ptr<BoundConstraint>> bound_constraints;
 
 	BoundOnConflictInfo on_conflict_info;
+	//! Whether this is an INSERT ... OVERWRITE
+	bool is_overwrite;
+	//! The PARTITION clause entries of INSERT ... OVERWRITE
+	vector<BoundInsertOverwriteEntry> overwrite_entries;
 
 public:
 	void Serialize(Serializer &serializer) const override;

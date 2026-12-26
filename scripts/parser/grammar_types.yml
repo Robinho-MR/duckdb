@@ -289,6 +289,12 @@ OnConflictInfo:
   by_value: true
   rules:
     - OnConflictClause
+
+InsertOverwriteInfo:
+  type: "unique_ptr<InsertOverwriteInfo>"
+  by_value: true
+  rules:
+    - InsertOverwriteClause
     - OnConflictAction
     - OnConflictUpdate
     - OnConflictNothing
@@ -392,6 +398,7 @@ Expression:
   by_value: true
   rules:
     - Expression
+    - InsertPartitionValue
     - ColumnDefaultExpr
     - SingleExpression
     - BaseExpression
@@ -1689,6 +1696,13 @@ overrides:
     by_value: true
   ColIdTypeList:
     type: "vector<pair<Identifier, unique_ptr<ParsedExpression>>>"
+    by_value: true
+  # insert.gram
+  InsertPartitionClause:
+    type: "vector<pair<Identifier, unique_ptr<ParsedExpression>>>"
+    by_value: true
+  InsertPartitionEntry:
+    type: "pair<Identifier, unique_ptr<ParsedExpression>>"
     by_value: true
   # create_index.gram
   RelOption:

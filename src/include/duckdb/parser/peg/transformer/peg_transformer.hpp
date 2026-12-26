@@ -215,6 +215,8 @@ DUCKDB_REGISTER_TRANSFORM_RESULT_TYPE("duckdb.transform_result.unique_ptr<Create
 DUCKDB_REGISTER_TRANSFORM_RESULT_TYPE("duckdb.transform_result.unique_ptr<DropStatement>", unique_ptr<DropStatement>);
 DUCKDB_REGISTER_TRANSFORM_RESULT_TYPE("duckdb.transform_result.unique_ptr<ExternalResourceOptions>",
                                       unique_ptr<ExternalResourceOptions>);
+DUCKDB_REGISTER_TRANSFORM_RESULT_TYPE("duckdb.transform_result.unique_ptr<InsertOverwriteInfo>",
+                                      unique_ptr<InsertOverwriteInfo>);
 DUCKDB_REGISTER_TRANSFORM_RESULT_TYPE("duckdb.transform_result.unique_ptr<MacroFunction>", unique_ptr<MacroFunction>);
 DUCKDB_REGISTER_TRANSFORM_RESULT_TYPE("duckdb.transform_result.unique_ptr<MergeIntoAction>",
                                       unique_ptr<MergeIntoAction>);
@@ -2140,6 +2142,12 @@ public:
 	                                                                      GeneratedTransformProcess &process);
 	static arena_ptr<TransformResultValue> FinalizeInsertAliasTrampoline(PEGTransformer &transformer,
 	                                                                     GeneratedTransformProcess &process);
+	static arena_ptr<TransformResultValue> FinalizeInsertOverwriteClauseTrampoline(PEGTransformer &transformer,
+	                                                                               GeneratedTransformProcess &process);
+	static arena_ptr<TransformResultValue> FinalizeInsertPartitionClauseTrampoline(PEGTransformer &transformer,
+	                                                                               GeneratedTransformProcess &process);
+	static arena_ptr<TransformResultValue> FinalizeInsertPartitionEntryTrampoline(PEGTransformer &transformer,
+	                                                                              GeneratedTransformProcess &process);
 	static arena_ptr<TransformResultValue> FinalizeColumnListTrampoline(PEGTransformer &transformer,
 	                                                                    GeneratedTransformProcess &process);
 	static arena_ptr<TransformResultValue> FinalizeInsertColumnListTrampoline(PEGTransformer &transformer,
@@ -4024,6 +4032,7 @@ public:
 	static unique_ptr<SQLStatement>
 	TransformInsertStatement(PEGTransformer &transformer, optional<CommonTableExpressionMap> with_clause,
 	                         const optional<OnConflictAction> &or_action, unique_ptr<BaseTableRef> insert_target,
+	                         optional<unique_ptr<InsertOverwriteInfo>> insert_overwrite_clause,
 	                         const optional<InsertColumnOrder> &by_name_or_position,
 	                         const optional<vector<string>> &insert_column_list, bool has_overriding_clause,
 	                         InsertValues insert_values, optional<unique_ptr<OnConflictInfo>> on_conflict_clause,
@@ -4036,6 +4045,15 @@ public:
 	                                                      unique_ptr<BaseTableRef> base_table_name,
 	                                                      const optional<Identifier> &insert_alias);
 	static Identifier TransformInsertAlias(PEGTransformer &transformer, const Identifier &identifier);
+	static unique_ptr<InsertOverwriteInfo> TransformInsertOverwriteClause(
+	    PEGTransformer &transformer,
+	    optional<vector<pair<Identifier, unique_ptr<ParsedExpression>>>> insert_partition_clause);
+	static vector<pair<Identifier, unique_ptr<ParsedExpression>>>
+	TransformInsertPartitionClause(PEGTransformer &transformer,
+	                               vector<pair<Identifier, unique_ptr<ParsedExpression>>> insert_partition_entry);
+	static pair<Identifier, unique_ptr<ParsedExpression>>
+	TransformInsertPartitionEntry(PEGTransformer &transformer, const Identifier &col_id,
+	                              optional<unique_ptr<ParsedExpression>> insert_partition_value);
 	static vector<string> TransformColumnList(PEGTransformer &transformer, const vector<Identifier> &col_id);
 	static vector<string> TransformInsertColumnList(PEGTransformer &transformer, const vector<string> &column_list);
 	static InsertValues TransformSelectInsertValues(PEGTransformer &transformer,

@@ -355,6 +355,12 @@
         "serialize_condition": "qualified_name.Path().size() > 3",
         "deserialize_default": "QualifiedName()",
         "deserialize_skip_assign": true
+      },
+      {
+        "id": 211,
+        "name": "overwrite",
+        "type": "InsertOverwriteInfo*",
+        "version": "v2.1.0"
       }
     ],
     "finalize_deserialization": [

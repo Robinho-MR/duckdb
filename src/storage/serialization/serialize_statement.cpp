@@ -8,9 +8,22 @@
 #include "duckdb/parser/statement/select_statement.hpp"
 #include "duckdb/parser/statement/update_statement.hpp"
 #include "duckdb/parser/statement/insert_statement.hpp"
+#include "duckdb/parser/query_node/insert_query_node.hpp"
 #include "duckdb/parser/statement/merge_into_statement.hpp"
 
 namespace duckdb {
+
+void InsertOverwriteInfo::Serialize(Serializer &serializer) const {
+	serializer.WritePropertyWithDefault<vector<Identifier>>(100, "partition_columns", partition_columns);
+	serializer.WritePropertyWithDefault<vector<unique_ptr<ParsedExpression>>>(101, "partition_values", partition_values);
+}
+
+unique_ptr<InsertOverwriteInfo> InsertOverwriteInfo::Deserialize(Deserializer &deserializer) {
+	auto result = duckdb::unique_ptr<InsertOverwriteInfo>(new InsertOverwriteInfo());
+	deserializer.ReadPropertyWithDefault<vector<Identifier>>(100, "partition_columns", result->partition_columns);
+	deserializer.ReadPropertyWithDefault<vector<unique_ptr<ParsedExpression>>>(101, "partition_values", result->partition_values);
+	return result;
+}
 
 void MergeIntoAction::Serialize(Serializer &serializer) const {
 	serializer.WriteProperty<MergeActionType>(100, "action_type", action_type);

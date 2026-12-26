@@ -1193,6 +1193,10 @@ unique_ptr<TableRef> PEGTransformerFactory::TransformCTEDMLBody(PEGTransformer &
 	unique_ptr<QueryNode> query_node;
 	switch (statement->type) {
 	case StatementType::INSERT_STATEMENT:
+		if (statement->Cast<InsertStatement>().node->overwrite) {
+			// a CTE body runs as a part of the statement, which cannot replace the rows of a table
+			throw ParserException("INSERT OVERWRITE cannot be used in a WITH clause");
+		}
 		query_node = unique_ptr_cast<InsertQueryNode, QueryNode>(std::move(statement->Cast<InsertStatement>().node));
 		break;
 	case StatementType::UPDATE_STATEMENT:
