@@ -2471,4 +2471,147 @@ TEST_CASE("V2 table: stability property", "[capi_v2][table_function]") {
 	duckdb_v2_logical_type_destroy(&bigint);
 }
 
+// ===========================================================================
+// vector_set_size allocates the storage of a vector that the chunk has not allocated yet. A function that only sizes
+// a column leaves it unwritten, which must not crash an operator reading it (e.g. a sort).
+// ===========================================================================
+
+namespace {
+
+struct UnwrittenState {
+	int64_t count = 0;
+	int64_t position = 0;
+};
+//! The column types of unwritten_columns: created by the test, since a bind callback must not REQUIRE
+duckdb_v2_logical_type_handle unwritten_types[4] = {};
+const char *const UNWRITTEN_NAMES[4] = {"a", "b", "s", "l"};
+
+void DeleteUnwrittenState(void *ptr) {
+	delete static_cast<UnwrittenState *>(ptr);
+}
+
+void UnwrittenBindCb(duckdb_v2_function_bind_info_handle info, duckdb_v2_table_function_bind_info_handle result,
+                     duckdb_v2_context_handle, duckdb_v2_error_info_handle *err) {
+	duckdb_v2_value_handle value = nullptr;
+	if (duckdb_v2_function_bind_get_arg_value(info, 0, &value, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	int64_t count = 0;
+	auto rc = duckdb_v2_value_get_bigint(value, &count, err);
+	duckdb_v2_value_destroy(&value);
+	if (rc != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	for (idx_t i = 0; i < 4; i++) {
+		if (duckdb_v2_table_function_bind_add_result_column(result, UNWRITTEN_NAMES[i], 1, unwritten_types[i], err) !=
+		    DUCKDB_V2_ERROR_NONE) {
+			return;
+		}
+	}
+	duckdb_v2_opaque bind_data = {new UnwrittenState {count, 0}, DeleteUnwrittenState, nullptr};
+	duckdb_v2_function_bind_set_bind_data(info, &bind_data, err);
+}
+
+//! Writes "a", the list entries of "l" (one element each) and nothing else: "b", "s" and the elements of "l" are only
+//! sized
+void UnwrittenExecCb(duckdb_v2_data_source_exec_info_handle info, duckdb_v2_context_handle,
+                     duckdb_v2_error_info_handle *err) {
+	void *bind_ptr = nullptr;
+	duckdb_v2_data_chunk_handle chunk = nullptr;
+	if (duckdb_v2_data_source_exec_get_bind_data(info, &bind_ptr, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_data_source_exec_get_output_chunk(info, &chunk, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	auto &state = *static_cast<UnwrittenState *>(bind_ptr);
+	auto remaining = state.count - state.position;
+	auto produced = static_cast<idx_t>(remaining < static_cast<int64_t>(STANDARD_VECTOR_SIZE)
+	                                       ? remaining
+	                                       : static_cast<int64_t>(STANDARD_VECTOR_SIZE));
+	duckdb_v2_vector_handle vectors[4] = {};
+	for (idx_t i = 0; i < 4; i++) {
+		if (duckdb_v2_data_chunk_get_vector(chunk, i, &vectors[i], err) != DUCKDB_V2_ERROR_NONE) {
+			return;
+		}
+	}
+	void *raw = nullptr;
+	if (duckdb_v2_vector_set_size(vectors[0], produced, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_vector_get_data_mutable(vectors[0], &raw, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	for (idx_t i = 0; i < produced; i++) {
+		static_cast<int64_t *>(raw)[i] = state.count - state.position - static_cast<int64_t>(i);
+	}
+	if (duckdb_v2_vector_set_size(vectors[1], produced, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_vector_set_size(vectors[2], produced, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_vector_set_size(vectors[3], produced, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_vector_get_data_mutable(vectors[3], &raw, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	for (idx_t i = 0; i < produced; i++) {
+		static_cast<duckdb_v2_list_entry *>(raw)[i] = {i, 1};
+	}
+	duckdb_v2_vector_handle elements = nullptr;
+	if (duckdb_v2_vector_get_child(vectors[3], 0, &elements, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_vector_set_size(elements, produced, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	state.position += static_cast<int64_t>(produced);
+}
+
+} // namespace
+
+TEST_CASE("V2 table: a sized but unwritten column reads as false and empty", "[capi_v2][table_function]") {
+	EnvFixture fx;
+	unwritten_types[0] = MakeType(fx.factory, DUCKDB_V2_LOGICAL_TYPE_ID_BIGINT);
+	unwritten_types[1] = MakeType(fx.factory, DUCKDB_V2_LOGICAL_TYPE_ID_BOOLEAN);
+	unwritten_types[2] = MakeType(fx.factory, DUCKDB_V2_LOGICAL_TYPE_ID_VARCHAR);
+	unwritten_types[3] = MakeListType(fx.factory, DUCKDB_V2_LOGICAL_TYPE_ID_INTEGER);
+	auto function = MakeTable(fx.conn, "unwritten_columns");
+	TableSigParam(SigOf(function), "n", unwritten_types[0]);
+	REQUIRE(duckdb_v2_table_function_set_bind_callback(function, UnwrittenBindCb, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_data_source_set_exec_callback(TestSourceOf(function), UnwrittenExecCb, nullptr) ==
+	        DUCKDB_V2_ERROR_NONE);
+	REQUIRE(TestRegisterTable(fx.conn, function, nullptr) == DUCKDB_V2_ERROR_NONE);
+	TestDestroyTable(&function);
+
+	// The window sorts on "a" and carries the unwritten columns as its payload, over several batches
+	const std::string sorted = "(SELECT b, s, l, row_number() OVER (ORDER BY a) AS rn FROM unwritten_columns(5000))";
+	REQUIRE(QueryI64(fx.conn, "SELECT (count(b) + count(s) + count(l))::BIGINT FROM " + sorted + " WHERE rn > 0") ==
+	        15000);
+	REQUIRE(QueryI64(fx.conn, "SELECT (bool_or(b)::INT + max(length(s)) + sum(len(l)))::BIGINT FROM " + sorted +
+	                              " WHERE rn > 0") == 5000);
+	// the elements of "l" are a child the list allocates itself: they are read, but their values are not checked
+	REQUIRE(QueryI64(fx.conn, "SELECT count(hash(l[1]))::BIGINT FROM " + sorted + " WHERE rn > 0") == 5000);
+	for (auto &type : unwritten_types) {
+		duckdb_v2_logical_type_destroy(&type);
+	}
+}
+
+TEST_CASE("V2: vector_set_size gives a fresh chunk vector zeroed storage", "[capi_v2][data_chunk]") {
+	EnvFixture fx;
+	DUCKDB_V2_LOGICAL_TYPE_ID ids[] = {DUCKDB_V2_LOGICAL_TYPE_ID_BOOLEAN, DUCKDB_V2_LOGICAL_TYPE_ID_BIGINT,
+	                                   DUCKDB_V2_LOGICAL_TYPE_ID_VARCHAR};
+	for (auto id : ids) {
+		auto type = MakeType(fx.factory, id);
+		duckdb_v2_data_chunk_handle chunk = nullptr;
+		REQUIRE(duckdb_v2_data_chunk_create(fx.factory, &type, 1, &chunk, nullptr) == DUCKDB_V2_ERROR_NONE);
+		duckdb_v2_logical_type_destroy(&type);
+		duckdb_v2_vector_handle vec = nullptr;
+		REQUIRE(duckdb_v2_data_chunk_get_vector(chunk, 0, &vec, nullptr) == DUCKDB_V2_ERROR_NONE);
+		REQUIRE(duckdb_v2_vector_set_size(vec, 5, nullptr) == DUCKDB_V2_ERROR_NONE);
+		duckdb_v2_vector_view view {};
+		REQUIRE(duckdb_v2_vector_get_view(vec, &view, nullptr) == DUCKDB_V2_ERROR_NONE);
+		REQUIRE(view.data != nullptr);
+		REQUIRE(view.count == 5);
+		auto bytes = static_cast<const uint8_t *>(view.data);
+		const idx_t width = id == DUCKDB_V2_LOGICAL_TYPE_ID_BOOLEAN  ? 1
+		                    : id == DUCKDB_V2_LOGICAL_TYPE_ID_BIGINT ? 8
+		                                                             : 16;
+		for (idx_t i = 0; i < 5 * width; i++) {
+			REQUIRE(bytes[i] == 0);
+		}
+		duckdb_v2_data_chunk_destroy(&chunk);
+	}
+}
+
 } // namespace test_capi_v2

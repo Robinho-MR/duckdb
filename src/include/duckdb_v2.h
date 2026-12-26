@@ -9808,6 +9808,10 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vector_get_size(duckdb_v2_vector_handle v
  * The counterpart of vector_get_size: it declares how many logical elements the vector now holds. It reserves enough
  * space for size logical elements.
  *
+ * The caller must write or mark invalid every element below `size`; for a LIST vector, that includes every list entry
+ * (offset and length). Storage that this call has to allocate is zero-filled, so an element or list entry left
+ * unwritten in a fresh buffer reads as zero/false/empty, but callers must not rely on that.
+ *
  * history:
  * - unstable: v2.0.0
  *
