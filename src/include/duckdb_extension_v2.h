@@ -2545,8 +2545,14 @@ typedef struct {
 	DUCKDB_V2_ERROR(*duckdb_v2_aggregate_function_bind_set_frequency_expression)
 	(duckdb_v2_aggregate_function_bind_info_handle info, const char *expression, idx_t expression_length,
 	 const char *ordered_expression, idx_t ordered_expression_length, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_aggregate_function_combine_get_factory)
+	(duckdb_v2_aggregate_function_combine_info_handle info, duckdb_v2_factory_handle *out_factory,
+	 duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_aggregate_function_finalize_get_factory)
 	(duckdb_v2_aggregate_function_finalize_info_handle info, duckdb_v2_factory_handle *out_factory,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_aggregate_function_update_get_factory)
+	(duckdb_v2_aggregate_function_update_info_handle info, duckdb_v2_factory_handle *out_factory,
 	 duckdb_v2_error_info_handle *err);
 #endif
 	// capigen:end appended
@@ -5786,8 +5792,14 @@ typedef struct {
 	duckdb_ext_api.duckdb_v2_aggregate_function_bind_set_frequency_expression
 #endif
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_aggregate_function_combine_get_factory duckdb_ext_api.duckdb_v2_aggregate_function_combine_get_factory
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_aggregate_function_finalize_get_factory                                                              \
 	duckdb_ext_api.duckdb_v2_aggregate_function_finalize_get_factory
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_aggregate_function_update_get_factory duckdb_ext_api.duckdb_v2_aggregate_function_update_get_factory
 #endif
 // capigen:end appended
 #endif // DUCKDB_BUILD_STATIC_EXTENSION

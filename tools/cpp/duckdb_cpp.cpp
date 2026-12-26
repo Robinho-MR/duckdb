@@ -5462,11 +5462,25 @@ auto AggregateFunction::CombineInput::GetSources() const -> void ** {
 	return states;
 }
 
+auto AggregateFunction::UpdateInput::GetFactory() const -> Factory {
+	duckdb_v2_factory_handle factory = nullptr;
+	CheckedAPICall(duckdb_v2_aggregate_function_update_get_factory,
+	               static_cast<duckdb_v2_aggregate_function_update_info_handle>(args), &factory);
+	return detail::HandleFactory::Make<Factory>(factory);
+}
+
 auto AggregateFunction::UpdateInput::GetArena() const -> Arena {
 	duckdb_v2_arena_handle arena = nullptr;
 	CheckedAPICall(duckdb_v2_aggregate_function_update_get_arena,
 	               static_cast<duckdb_v2_aggregate_function_update_info_handle>(args), &arena);
 	return detail::HandleFactory::Make<Arena>(arena);
+}
+
+auto AggregateFunction::CombineInput::GetFactory() const -> Factory {
+	duckdb_v2_factory_handle factory = nullptr;
+	CheckedAPICall(duckdb_v2_aggregate_function_combine_get_factory,
+	               static_cast<duckdb_v2_aggregate_function_combine_info_handle>(args), &factory);
+	return detail::HandleFactory::Make<Factory>(factory);
 }
 
 auto AggregateFunction::CombineInput::GetArena() const -> Arena {

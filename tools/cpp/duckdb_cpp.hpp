@@ -5510,6 +5510,11 @@ public:
 		/// Unstable API.
 		auto GetArena() const -> Arena;
 
+		/// The factory of the function's database, to create values and casts, e.g. to encode a value a state keeps
+		/// exactly. It knows the built-in types and casts and those registered on the database, not its catalog; the
+		/// same for every call of the function. Borrowed, valid only for the callback duration. Unstable API.
+		auto GetFactory() const -> Factory;
+
 	private:
 		explicit UpdateInput(void *args) : args(args) {
 		}
@@ -5554,6 +5559,9 @@ public:
 		/// freed after the callback, so a target copies what it keeps of a source into this arena. Unstable API.
 		auto GetArena() const -> Arena;
 
+		/// The factory of the function's database; see `UpdateInput::GetFactory`. Unstable API.
+		auto GetFactory() const -> Factory;
+
 	private:
 		explicit CombineInput(void *args) : args(args) {
 		}
@@ -5597,9 +5605,8 @@ public:
 		/// `GetResultOffset() + i`.
 		auto GetResultOffset() const -> idx_t;
 
-		/// A factory to build result values with, e.g. nested or VARIANT values a state keeps encoded. It knows the
-		/// built-in types and casts and those registered on the database, not its catalog. Borrowed, valid only for
-		/// the callback duration. Unstable API.
+		/// The factory of the function's database, see `UpdateInput::GetFactory`, e.g. to build the nested or VARIANT
+		/// values a state keeps encoded. Unstable API.
 		/// @throws InvalidInputException In the export callback, which has none.
 		auto GetFactory() const -> Factory;
 
