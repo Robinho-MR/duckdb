@@ -1,0 +1,59 @@
+# name: test/sql/aggregate/aggregates/frequency_aggregates_untyped.test
+# description: mode, entropy and histogram of a NULL argument or an unresolved parameter give core's results
+# group: [aggregates]
+
+statement ok
+CREATE TABLE t AS SELECT r % 3 AS g FROM range(9) t(r);
+
+# a NULL argument, ungrouped and grouped
+query IRI
+SELECT mode(NULL), entropy(NULL), histogram(NULL) FROM t
+----
+NULL	0.0	NULL
+
+query IIRI
+SELECT g, mode(NULL), entropy(NULL), histogram(NULL) FROM t GROUP BY g ORDER BY g
+----
+0	NULL	0.0	NULL
+1	NULL	0.0	NULL
+2	NULL	0.0	NULL
+
+query IRI
+SELECT mode(NULL), entropy(NULL), histogram(NULL) FROM t WHERE false
+----
+NULL	0.0	NULL
+
+# a typed NULL
+query IRI
+SELECT mode(NULL::INTEGER), entropy(NULL::INTEGER), histogram(NULL::INTEGER) FROM t
+----
+NULL	0.0	NULL
+
+# a parameter resolved only at execution
+statement ok
+PREPARE freq AS SELECT mode(?), entropy(?), histogram(?) FROM t
+
+query IRI
+EXECUTE freq(2, 2, 2)
+----
+2	0.0	{2=9}
+
+query IRI
+EXECUTE freq('a', 'a', 'a')
+----
+a	0.0	{a=9}
+
+query IRI
+EXECUTE freq(NULL, NULL, NULL)
+----
+NULL	0.0	NULL
+
+statement ok
+PREPARE grouped AS SELECT g, mode(g + ?), entropy(g + ?), histogram(g + ?) FROM t GROUP BY g ORDER BY g
+
+query IIRI
+EXECUTE grouped(10, 10, 10)
+----
+0	10	0.0	{10=3}
+1	11	0.0	{11=3}
+2	12	0.0	{12=3}

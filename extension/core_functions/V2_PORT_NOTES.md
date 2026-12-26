@@ -106,8 +106,15 @@ Each row lists the blocker that is left; a function can have several.
   counts, one heap-allocated hash map per state (core: an arena map). mode breaks ties by the first value seen, and
   over a window frame by the first in the frame, as core. INTERVAL values count normalized for mode (a bare
   INTERVAL) and entropy (also nested), as stored for histogram, as core. Types holding a VARIANT are keyed by their
-  value key: the native `histogram(x)` lists them in value-key order, and the binned `histogram(x, bins)` finds a
-  value's bin in value-key order, not in SQL order.
+  value key: the native `histogram(x)` lists them in value-key order, not in SQL order. The native entropy sums over
+  a hash map, so its last digits can differ from core's, whose map iterates in another order (windows and
+  list_entropy only; a GROUP BY is lowered).
+- **Parity loss: the binned `histogram(x, bins)` refuses a type holding a VARIANT** (a not-implemented error naming
+  the type), where core bins it. A value's bin is found by ordering it against the bins, and V2 cannot order VARIANT
+  values as SQL does: `SortKeyEncoder` has no VARIANT case, a collation key of a VARIANT is the value itself, there is
+  no call that binds a scalar comparison, and the value key orders by type text and value text. The only route left,
+  `CreateAggregate("min")` run over two-row groups for every comparison (and every bin sort, per group), was not
+  taken. Recorded in `test_binned_histogram.test` (3 statements) and `variant_cast_type_null.test` (1).
 - **Engine helpers have to be duplicated** (as ICU did): Date/Timestamp/Interval arithmetic, StrfTime, Hugeint and
   Decimal casts, sort keys, string utilities, `VectorOperations::Hash`, the client's PCG generator (`random()` seeds
   its own generator from `Context::NextRandomSeed`, so the values after `setseed()` only match core's if the

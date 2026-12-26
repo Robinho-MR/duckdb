@@ -288,6 +288,11 @@ template <bool RANGE>
 void HistogramBind(AggregateFunction::BindInput &input) {
 	auto type = input.GetArgType(ARG);
 	const auto format = KeyFormatOf(type);
+	if (RANGE && format.kind == KeyKind::VALUE_KEY) {
+		// a VARIANT has no sort key here, and its value key does not order values as SQL does
+		throw cxx::NotImplementedException("histogram with bins does not support the type " + type.ToText() +
+		                                   ": values holding a VARIANT cannot be ordered against the bins");
+	}
 	HistogramBindData data(type.Copy(), format, RANGE);
 	auto &factory = input.GetContext().GetFactory();
 	data.other_value = OtherBucketValue(factory, type);

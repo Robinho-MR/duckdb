@@ -352,22 +352,23 @@ SELECT histogram(union_value(a := 1), [{'tag': 0::UTINYINT, 'a': 1}])
 ----
 <REGEX>:Binder Error.*Cannot deduce template type 'T'.*
 
-# an integer argument unifies with VARIANT bins
-query I
+# an integer argument unifies with VARIANT bins, which binned histograms do not support: a VARIANT cannot be ordered
+# against the bins (core_functions V2 port; core returned {1=1})
+statement error
 SELECT histogram(1, [1::VARIANT])
 ----
-{1=1}
+<REGEX>:.*histogram with bins does not support the type VARIANT.*
 
-# conversions the unified VARIANT type does not support keep failing at runtime
+# (core: a Conversion Error at runtime, TYPE -> VARIANT)
 statement error
 SELECT histogram(get_type(1), [1::VARIANT])
 ----
-<REGEX>:.*Conversion Error.*TYPE -> VARIANT.*
+<REGEX>:.*histogram with bins does not support the type VARIANT.*
 
 statement error
 SELECT histogram(v, b) FROM (VALUES (1::VARIANT, [get_type(1)])) t(v, b)
 ----
-<REGEX>:.*Conversion Error.*TYPE -> VARIANT.*
+<REGEX>:.*histogram with bins does not support the type VARIANT.*
 
 # array bins of the matching size still work
 query I
