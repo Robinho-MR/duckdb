@@ -289,15 +289,15 @@ OnConflictInfo:
   by_value: true
   rules:
     - OnConflictClause
+    - OnConflictAction
+    - OnConflictUpdate
+    - OnConflictNothing
 
 InsertOverwriteInfo:
   type: "unique_ptr<InsertOverwriteInfo>"
   by_value: true
   rules:
     - InsertOverwriteClause
-    - OnConflictAction
-    - OnConflictUpdate
-    - OnConflictNothing
 
 MergeIntoAction:
   type: "unique_ptr<MergeIntoAction>"

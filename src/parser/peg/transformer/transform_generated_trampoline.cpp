@@ -17247,7 +17247,7 @@ PEGTransformerFactory::FinalizeOnConflictClauseTrampoline(PEGTransformer &transf
 	if (process.child_results[0]) {
 		on_conflict_target = process.TakeResult<OnConflictExpressionTarget>(0);
 	}
-	auto on_conflict_action = process.TakeResult<unique_ptr<InsertOverwriteInfo>>(1);
+	auto on_conflict_action = process.TakeResult<unique_ptr<OnConflictInfo>>(1);
 	auto result = TransformOnConflictClause(transformer, std::move(on_conflict_target), std::move(on_conflict_action));
 	return transformer.MakeResult<unique_ptr<OnConflictInfo>>(std::move(result));
 }
@@ -17281,14 +17281,14 @@ PEGTransformerFactory::FinalizeOnConflictUpdateTrampoline(PEGTransformer &transf
 		where_clause = process.TakeResult<unique_ptr<ParsedExpression>>(1);
 	}
 	auto result = TransformOnConflictUpdate(transformer, std::move(update_set_clause_list), std::move(where_clause));
-	return transformer.MakeResult<unique_ptr<InsertOverwriteInfo>>(std::move(result));
+	return transformer.MakeResult<unique_ptr<OnConflictInfo>>(std::move(result));
 }
 
 arena_ptr<TransformResultValue>
 PEGTransformerFactory::FinalizeOnConflictNothingTrampoline(PEGTransformer &transformer,
                                                            GeneratedTransformProcess &process) {
 	auto result = TransformOnConflictNothing(transformer);
-	return transformer.MakeResult<unique_ptr<InsertOverwriteInfo>>(std::move(result));
+	return transformer.MakeResult<unique_ptr<OnConflictInfo>>(std::move(result));
 }
 
 arena_ptr<TransformResultValue>
