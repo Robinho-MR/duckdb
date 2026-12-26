@@ -302,6 +302,34 @@ TEST_CASE("Stable C++API: aggregate function registers and executes", "[cpp_api]
 	REQUIRE(destroy_runs >= 1);
 }
 
+TEST_CASE("Stable C++API: registering an aggregate name again adds overloads", "[cpp_api]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	auto &factory = conn.GetFactory();
+
+	for (idx_t params = 1; params <= 2; params++) {
+		auto function = AggregateFunction::Create(factory);
+		function.SetName("cpp_ov_sum")
+		    .WithSignature([&](FunctionSignature &sig) {
+			    sig.AddParameter("a", factory.ParseType("INTEGER"));
+			    if (params == 2) {
+				    sig.AddParameter("b", factory.ParseType("VARCHAR"));
+			    }
+			    sig.SetReturnType(factory.ParseType("BIGINT"));
+		    })
+		    .SetSizeCallback(SumSize)
+		    .SetInitCallback(SumInit)
+		    .SetUpdateCallback(SumUpdate)
+		    .SetCombineCallback(SumCombine)
+		    .SetFinalizeCallback(SumFinalize);
+		conn.Register(function);
+	}
+	REQUIRE(CollectBigInts(conn.Execute("SELECT cpp_ov_sum(r::INTEGER) FROM range(10) t(r)")) ==
+	        std::vector<int64_t> {45});
+	REQUIRE(CollectBigInts(conn.Execute("SELECT cpp_ov_sum(r::INTEGER, 'x') FROM range(10) t(r)")) ==
+	        std::vector<int64_t> {45});
+}
+
 TEST_CASE("Stable C++API: aggregate function data flows user->bind->callbacks", "[cpp_api]") {
 	auto db = Instance(":memory:");
 	auto conn = db.Connect();

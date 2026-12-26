@@ -1,5 +1,6 @@
 #include "duckdb/function/aggregate_function_input.hpp"
 #include "duckdb/catalog/catalog.hpp"
+#include "duckdb/catalog/catalog_entry/aggregate_function_catalog_entry.hpp"
 #include "duckdb/main/capi/capi_function_signature.hpp"
 #include "duckdb/common/type_visitor.hpp"
 #include "duckdb/common/types.hpp"
@@ -345,6 +346,22 @@ duckdb_state duckdb_register_aggregate_function_set(duckdb_connection connection
 		auto con = reinterpret_cast<duckdb::Connection *>(connection);
 		con->context->RunFunctionInTransaction([&]() {
 			auto &catalog = duckdb::Catalog::GetSystemCatalog(*con->context);
+			auto existing =
+			    catalog.GetEntry(*con->context, duckdb::CatalogType::AGGREGATE_FUNCTION_ENTRY,
+			                     duckdb::Identifier::DefaultSchema(), set.name, duckdb::OnEntryNotFound::RETURN_NULL);
+			if (existing && existing->type == duckdb::CatalogType::AGGREGATE_FUNCTION_ENTRY) {
+				// new signatures are added as overloads, but an existing signature is not replaced
+				auto &existing_set = existing->Cast<duckdb::AggregateFunctionCatalogEntry>().functions;
+				for (idx_t new_idx = 0; new_idx < set.Size(); new_idx++) {
+					auto &signature = set.GetFunctionByOffset(new_idx)->GetSignature();
+					for (idx_t old_idx = 0; old_idx < existing_set.Size(); old_idx++) {
+						if (signature.IsSameOverload(existing_set.GetFunctionByOffset(old_idx)->GetSignature())) {
+							throw duckdb::CatalogException("Aggregate function \"%s\" already has this overload",
+							                               set.name.GetIdentifierName());
+						}
+					}
+				}
+			}
 			duckdb::CreateAggregateFunctionInfo sf_info(set);
 			sf_info.on_conflict = duckdb::OnCreateConflict::ALTER_ON_CONFLICT;
 			catalog.CreateFunction(*con->context, sf_info);
