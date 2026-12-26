@@ -84,7 +84,7 @@ template <class PREDICATE>
 static void ComparatorToBoolean(const Vector &left, const Vector &right, Vector &result, const ExpressionType comp,
                                 PREDICATE predicate) {
 	D_ASSERT(result.GetType() == LogicalType::BOOLEAN);
-	Vector comparator_result(LogicalType::TINYINT);
+	Vector comparator_result(LogicalType::TINYINT, MaxValue<idx_t>(left.size(), right.size()));
 	VectorOperations::Comparator(left, right, comparator_result, comp);
 	const auto count = comparator_result.size();
 	auto cmp_data = comparator_result.Values<int8_t>();
