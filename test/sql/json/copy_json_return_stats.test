@@ -1,0 +1,24 @@
+# name: test/sql/json/copy_json_return_stats.test
+# description: COPY ... (FORMAT json, RETURN_STATS) reports the rows and the stored size of every file
+# group: [json]
+
+require json
+
+statement ok
+CREATE TABLE stats AS WITH s AS (COPY (SELECT range i, range % 2 p FROM range(1000)) TO '{TEST_DIR}/json_stats' (FORMAT json, PARTITION_BY (p), RETURN_STATS, OVERWRITE)) FROM s;
+
+query II
+SELECT count, partition_keys FROM stats ORDER BY partition_keys['p'];
+----
+500	{p=0}
+500	{p=1}
+
+query I
+SELECT bool_and(s.file_size_bytes = b.size) FROM stats s JOIN read_blob('{TEST_DIR}/json_stats/**/*.json') b ON s.filename = b.filename;
+----
+true
+
+query I
+SELECT count(*) FROM read_json('{TEST_DIR}/json_stats/**/*.json');
+----
+1000

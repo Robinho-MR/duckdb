@@ -1,0 +1,85 @@
+# name: test/sql/copy/csv/csv_return_stats.test
+# description: COPY ... (FORMAT csv, RETURN_STATS) reports the rows and the stored size of every file
+# group: [csv]
+
+statement ok
+CREATE TABLE integers AS SELECT range i, range % 3 AS p FROM range(20000);
+
+statement ok
+CREATE TABLE stats AS WITH s AS (COPY (SELECT i FROM integers) TO '{TEST_DIR}/csv_stats.csv' (RETURN_STATS)) FROM s;
+
+query IIIIII
+SELECT filename LIKE '%csv_stats.csv', count, footer_size_bytes, column_statistics, partition_keys, extra_info FROM stats;
+----
+true	20000	NULL	{}	NULL	{}
+
+query I
+SELECT s.file_size_bytes = b.size FROM stats s, read_blob('{TEST_DIR}/csv_stats.csv') b;
+----
+true
+
+# a compressed file reports the size it is stored with
+statement ok
+CREATE OR REPLACE TABLE stats AS WITH s AS (COPY (SELECT i FROM integers) TO '{TEST_DIR}/csv_stats.csv.gz' (RETURN_STATS)) FROM s;
+
+query II
+SELECT s.count, s.file_size_bytes = b.size FROM stats s, read_blob('{TEST_DIR}/csv_stats.csv.gz') b;
+----
+20000	true
+
+# partitioned: one row per file, with its partition
+statement ok
+CREATE OR REPLACE TABLE stats AS WITH s AS (COPY integers TO '{TEST_DIR}/csv_stats_partitioned' (FORMAT csv, PARTITION_BY (p), RETURN_STATS, OVERWRITE)) FROM s;
+
+query II
+SELECT count, partition_keys FROM stats ORDER BY partition_keys['p'];
+----
+6667	{p=0}
+6667	{p=1}
+6666	{p=2}
+
+query I
+SELECT bool_and(s.file_size_bytes = b.size) FROM stats s JOIN read_blob('{TEST_DIR}/csv_stats_partitioned/**/*.csv') b ON s.filename = b.filename;
+----
+true
+
+# rotated files, written in order: each file counts its own rows
+statement ok
+SET preserve_insertion_order = true;
+
+statement ok
+CREATE OR REPLACE TABLE stats AS WITH s AS (COPY (SELECT i FROM integers) TO '{TEST_DIR}/csv_stats_rotated' (FORMAT csv, FILE_SIZE_BYTES 10000, RETURN_STATS, OVERWRITE)) FROM s;
+
+query II
+SELECT count(*) > 1, sum(count) FROM stats;
+----
+true	20000
+
+query I
+SELECT bool_and(s.file_size_bytes = b.size) FROM stats s JOIN read_blob('{TEST_DIR}/csv_stats_rotated/*.csv') b ON s.filename = b.filename;
+----
+true
+
+query I
+SELECT bool_and(s.count = f.rows) FROM stats s JOIN (SELECT filename, count(*) AS rows FROM read_csv('{TEST_DIR}/csv_stats_rotated/*.csv', filename = true) GROUP BY filename) f ON s.filename = f.filename;
+----
+true
+
+# one file per thread
+statement ok
+CREATE OR REPLACE TABLE stats AS WITH s AS (COPY (SELECT i FROM integers) TO '{TEST_DIR}/csv_stats_per_thread' (FORMAT csv, PER_THREAD_OUTPUT, RETURN_STATS, OVERWRITE)) FROM s;
+
+query I
+SELECT sum(count) FROM stats;
+----
+20000
+
+query I
+SELECT bool_and(s.file_size_bytes = b.size) FROM stats s JOIN read_blob('{TEST_DIR}/csv_stats_per_thread/*.csv') b ON s.filename = b.filename;
+----
+true
+
+statement error
+COPY integers TO '{TEST_DIR}/csv_stats_both.csv' (RETURN_STATS, RETURN_FILES);
+----
+Can only set one of RETURN_FILES or RETURN_STATS
