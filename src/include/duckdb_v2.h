@@ -1691,6 +1691,146 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_connection_create_in_transaction(duckdb_v
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 /*!
+ * Opens a new connection to the instance of a context, independent of the context's transaction.
+ *
+ * Lets a callback run SQL that must not be part of the statement it is called in, such as provisioning steps that
+ * commit on their own. The connection starts with the default settings and search path of a new connection, runs its
+ * statements in transactions of its own (auto-commit unless it starts one with `BEGIN`), and does not see the
+ * uncommitted changes or the temporary objects of the context. A failing statement of the connection does not affect
+ * the context's transaction. The caller destroys it via `duckdb_v2_connection_destroy()`; it may outlive the callback,
+ * but not the instance.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param ctx The context whose instance the connection connects to.
+ * @param out_conn Receives the new connection handle.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_connection_create_from_context(duckdb_v2_context_handle ctx,
+                                                                      duckdb_v2_connection_handle *out_conn,
+                                                                      duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Reads an environment variable of the process, the way DuckDB reads one on behalf of a user.
+ *
+ * Fails with `ERROR_CONFIGURATION_PERMISSION` when `enable_external_access` is off, as reading the environment is
+ * external access. When the variable is not set, `present` receives false and `value` is left untouched; a variable set
+ * to the empty string is present.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param ctx The context to read the variable for.
+ * @param name The name of the variable. Borrowed for the duration of the call.
+ * @param name_length The length of `name` in bytes. `name` must be valid UTF-8, need not be null-terminated, and may be
+ * NULL only when this is 0.
+ * @param value Receives a pointer to the value of the variable. Borrowed from the context; valid until the next call of
+ * this function through the same context handle, at most for the duration of the callback.
+ * @param value_length Receives the length of `*value` in bytes.
+ * @param present Receives whether the variable is set.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_context_get_environment_variable(duckdb_v2_context_handle ctx, const char *name,
+                                                                        idx_t name_length, const char **value,
+                                                                        idx_t *value_length, bool *present,
+                                                                        duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Loads an extension the way DuckDB autoloads one it needs, e.g. `postgres_scanner` for `ATTACH (TYPE postgres)`.
+ *
+ * Does nothing when the extension is loaded already. Otherwise installs it first when `autoinstall_known_extensions` is
+ * on, from the autoinstall repository, then loads it. Fails with `ERROR_RESOURCE_AUTOLOAD` when installing or loading
+ * fails, with the reason in the error text.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param ctx The context to load the extension for.
+ * @param name The name of the extension. Borrowed for the duration of the call.
+ * @param name_length The length of `name` in bytes. `name` must be valid UTF-8, need not be null-terminated, and may be
+ * NULL only when this is 0.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_context_autoload_extension(duckdb_v2_context_handle ctx, const char *name,
+                                                                  idx_t name_length, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Looks up the extension repository stored under a name by `CREATE EXTENSION REPOSITORY`, as `INSTALL ... FROM <name>`
+ * resolves it.
+ *
+ * The repository is read from DuckDB's extension directory, through its file system: that fails with
+ * `ERROR_CONFIGURATION_PERMISSION` when `enable_external_access` is off. When no repository is stored under the name,
+ * `present` receives false and the outputs are left untouched. `host` receives the empty string for a repository added
+ * with a prefix rather than resolved from a host.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param ctx The context to look the repository up for.
+ * @param name The name of the repository. Borrowed for the duration of the call.
+ * @param name_length The length of `name` in bytes. `name` must be valid UTF-8, need not be null-terminated, and may be
+ * NULL only when this is 0.
+ * @param path Receives a pointer to the path (prefix) extensions are installed from. Borrowed from the context; valid
+ * until the next call of this function through the same context handle, at most for the duration of the callback.
+ * @param path_length Receives the length of `*path` in bytes.
+ * @param host Receives a pointer to the host the repository was resolved from, empty when it was added with a prefix.
+ * Borrowed like `path`.
+ * @param host_length Receives the length of `*host` in bytes.
+ * @param present Receives whether a repository is stored under the name.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_context_get_extension_repository(duckdb_v2_context_handle ctx, const char *name,
+                                                                        idx_t name_length, const char **path,
+                                                                        idx_t *path_length, const char **host,
+                                                                        idx_t *host_length, bool *present,
+                                                                        duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Whether an extension was installed from a named extension repository (`INSTALL <extension> FROM <repository>`):
+ * whether its file sits in the repository's own folder of an extension directory.
+ *
+ * The extension directories are read through DuckDB's file system: that fails with `ERROR_CONFIGURATION_PERMISSION`
+ * when `enable_external_access` is off.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param ctx The context to look the extension up for.
+ * @param extension The name of the extension. Borrowed for the duration of the call.
+ * @param extension_length The length of `extension` in bytes. `extension` must be valid UTF-8, need not be
+ * null-terminated, and may be NULL only when this is 0.
+ * @param repository The name of the repository. Borrowed for the duration of the call.
+ * @param repository_length The length of `repository` in bytes. `repository` must be valid UTF-8, need not be
+ * null-terminated, and may be NULL only when this is 0.
+ * @param installed Receives whether the extension is installed from the repository.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_context_is_extension_installed_from(
+    duckdb_v2_context_handle ctx, const char *extension, idx_t extension_length, const char *repository,
+    idx_t repository_length, bool *installed, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
  * Checks whether the query of a context was interrupted, e.g. by `duckdb_v2_connection_interrupt()` or because it ran
  * past the `max_execution_time` setting.
  *
