@@ -9596,6 +9596,7 @@ class VirtualViewEntry;
 class VirtualFunctionEntry;
 class VirtualTableModification;
 class ModifyPlanInput;
+class RowChangesPlanInput;
 class VirtualScanFunction;
 class VirtualCatalog;
 
@@ -10727,6 +10728,11 @@ public:
 	/// then runs many times. Does nothing unless overridden: the rows reach the `Sink` of the modification.
 	virtual auto PlanModification(ModifyPlanInput &input) -> void;
 
+	/// Plans an `UPDATE` or a `DELETE` of the table, or such an action of a `MERGE INTO`, see `RowChangesPlanInput`.
+	/// Runs when DuckDB plans the statement, also under plain `EXPLAIN` and once for a prepared statement that then
+	/// runs many times: an error thrown here refuses the statement before it runs. Does nothing unless overridden.
+	virtual auto PlanRowChanges(RowChangesPlanInput &input) -> void;
+
 	/// Binds the value a statement writes to a column declared with `VirtualTableInfo::SetColumnInsertCast`: called
 	/// for each such column an `INSERT`, an `UPDATE ... SET` (not `SET column = DEFAULT`) or the insert action of a
 	/// `MERGE INTO` writes. Without an expression set, the value is cast to the type of the column. Fails the
@@ -11078,6 +11084,28 @@ public:
 
 private:
 	ModifyPlanInput(void *info, void *transaction, void *context);
+
+	void *info;
+};
+
+/// What `VirtualTableEntry::PlanRowChanges` works with: what the `UPDATE` or `DELETE` being planned is. Borrowed, valid
+/// only for the call.
+class RowChangesPlanInput final : public detail::VirtualCatalogInput {
+	friend struct detail::VirtualCatalogAccess;
+
+public:
+	/// Whether the statement updates or deletes rows, as `VirtualTableEntry::ModifyBeginInput::GetKind` reports it.
+	auto GetKind() const -> VirtualTableEntry::Modification;
+	/// The statement the change belongs to: `StatementType::MERGE_INTO` for an action of a `MERGE INTO`, as
+	/// `VirtualTableEntry::ModifyBeginInput::GetStatementType` reports it.
+	auto GetStatementType() const -> StatementType;
+	/// Whether the statement returns the rows it changes (`RETURNING`).
+	auto IsReturning() const -> bool;
+	/// The name of the table the rows of are changed. Borrowed, valid only for the call.
+	auto GetTableName() const -> std::string_view;
+
+private:
+	RowChangesPlanInput(void *info, void *transaction, void *context);
 
 	void *info;
 };

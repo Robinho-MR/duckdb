@@ -69,8 +69,9 @@ handles:
 
   vcatalog_table_modify_plan_info:
     description: |
-      A borrowed opaque handle to an insert being planned, received by the table modify plan callback and valid only for
-      the duration of that call. It declares whether and how the rows are written to files.
+      A borrowed opaque handle to a modification being planned, received by the table modify plan callback and valid
+      only for the duration of that call. For an insert it declares whether and how the rows are written to files; an
+      `UPDATE` or a `DELETE` only reports what it is, see `[[vcatalog_table_modify_plan_get_kind]]`.
 
 #-----------------------------------------------------------------------------------------------------------------------
 # Enums
@@ -251,7 +252,7 @@ callbacks:
     parameters:
       info:
         type: vcatalog_table_modify_plan_info
-        description: Borrowed opaque handle to the insert being planned.
+        description: Borrowed opaque handle to the modification being planned.
       database:
         type: vcatalog_database
         description: Borrowed handle to the database the callback runs on.
@@ -264,8 +265,9 @@ callbacks:
       table:
         type: vcatalog_entry
         description: |
-          Borrowed handle to the table inserted into, an entry of the table kind. Null for `CREATE TABLE ... AS`, which
-          creates the table only when it runs: `[[vcatalog_table_modify_plan_get_create_info]]` describes it.
+          Borrowed handle to the table inserted into, updated or deleted from, an entry of the table kind. Null for
+          `CREATE TABLE ... AS`, which creates the table only when it runs:
+          `[[vcatalog_table_modify_plan_get_create_info]]` describes it.
       context:
         type: context
         description: Borrowed handle to the context of the connection planning the statement. Never null.
@@ -457,15 +459,18 @@ functions:
     lifecycle:
       - ["unstable", "v2.1.0", "2026-12-18"]
     description: |
-      Sets the optional table modify plan callback of the vcatalog, invoked when DuckDB plans an `INSERT` into a table
-      of a database of its type, a `CREATE TABLE ... AS`, or an insert action of a `MERGE INTO`: once per statement,
-      before it runs, and not again when a prepared statement runs again.
+      Sets the optional table modify plan callback of the vcatalog, invoked when DuckDB plans an `INSERT`, `UPDATE` or
+      `DELETE` of a table of a database of its type, a `CREATE TABLE ... AS`, or an action of a `MERGE INTO`: once per
+      statement and action, before it runs, and not again when a prepared statement runs again. Plain `EXPLAIN` plans
+      the statement too, so an error the callback reports fails it as well.
 
-      The callback may declare that the rows are written to files, with `[[vcatalog_table_modify_plan_write_files]]`,
-      `[[vcatalog_table_modify_plan_set_write_option]]`, `[[vcatalog_table_modify_plan_add_write_column]]` and
-      `[[vcatalog_table_modify_plan_set_order_by]]`. A callback that does not call
-      `[[vcatalog_table_modify_plan_write_files]]`, or no callback, leaves the insert as it is: the sink callback
-      receives the rows.
+      For an insert, the callback may declare that the rows are written to files, with
+      `[[vcatalog_table_modify_plan_write_files]]`, `[[vcatalog_table_modify_plan_set_write_option]]`,
+      `[[vcatalog_table_modify_plan_add_write_column]]` and `[[vcatalog_table_modify_plan_set_order_by]]`. A callback
+      that does not call `[[vcatalog_table_modify_plan_write_files]]`, or no callback, leaves the insert as it is: the
+      sink callback receives the rows. For an `UPDATE` or a `DELETE`, whose kind
+      `[[vcatalog_table_modify_plan_get_kind]]` reports, those functions and the functions that describe an
+      `INSERT ... OVERWRITE` fail; the callback can only refuse the statement.
     parameters:
       vcatalog:
         type: vcatalog
@@ -1598,9 +1603,9 @@ functions:
     lifecycle:
       - ["unstable", "v2.1.0", "2026-12-20"]
     description: |
-      Retrieves the name of the table the rows are inserted into: the table a `CREATE TABLE ... AS` creates, which does
-      not exist yet, or the table of an `INSERT` or an action of a `MERGE INTO`. The name is borrowed and valid only for
-      the duration of the callback.
+      Retrieves the name of the table the modification changes: the table a `CREATE TABLE ... AS` creates, which does
+      not exist yet, or the table of an `INSERT`, `UPDATE`, `DELETE` or an action of a `MERGE INTO`. The name is
+      borrowed and valid only for the duration of the callback.
     parameters:
       info:
         type: vcatalog_table_modify_plan_info
@@ -1616,6 +1621,75 @@ functions:
         indirection: 1
         kind: OUT
         description: Receives the length of `*name` in bytes. `*name` is not guaranteed to be null-terminated.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  vcatalog_table_modify_plan_get_kind:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-26"]
+    description: |
+      Retrieves what the planned modification does: `VCATALOG_TABLE_MODIFICATION_INSERT` for an `INSERT`, a
+      `CREATE TABLE ... AS` or an insert action of a `MERGE INTO`, `VCATALOG_TABLE_MODIFICATION_UPDATE` and
+      `VCATALOG_TABLE_MODIFICATION_DELETE` for an `UPDATE` and a `DELETE` or such an action, as
+      `[[vcatalog_table_modify_begin_get_kind]]` reports it once the modification begins.
+    parameters:
+      info:
+        type: vcatalog_table_modify_plan_info
+        description: The info handle.
+      kind:
+        type: VCATALOG_TABLE_MODIFICATION
+        indirection: 1
+        kind: OUT
+        description: Receives the kind of the modification.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  vcatalog_table_modify_plan_get_statement_type:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-26"]
+    description: |
+      Retrieves the statement the planned modification belongs to, as
+      `[[vcatalog_table_modify_begin_get_statement_type]]` reports it: `STATEMENT_TYPE_MERGE_INTO` for every action of a
+      `MERGE INTO`.
+    parameters:
+      info:
+        type: vcatalog_table_modify_plan_info
+        description: The info handle.
+      statement_type:
+        type: STATEMENT_TYPE
+        indirection: 1
+        kind: OUT
+        description: Receives the type of the statement.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  vcatalog_table_modify_plan_is_returning:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-26"]
+    description: |
+      Retrieves whether the statement returns the rows it changes (`RETURNING`), as
+      `[[vcatalog_table_modify_begin_is_returning]]` reports it. A `CREATE TABLE ... AS` never returns rows.
+    parameters:
+      info:
+        type: vcatalog_table_modify_plan_info
+        description: The info handle.
+      returning:
+        type: bool
+        indirection: 1
+        kind: OUT
+        description: Receives whether the statement returns the rows it changes.
       err:
         type: error_info
         indirection: 1

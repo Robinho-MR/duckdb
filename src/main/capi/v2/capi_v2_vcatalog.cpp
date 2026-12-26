@@ -711,8 +711,13 @@ public:
 	unique_ptr<CV2VCatalogModifyPlanInfo> PlanWriteFiles(ClientContext &context, CV2VCatalogSchema &schema,
 	                                                     optional_ptr<CV2VCatalogTable> table,
 	                                                     optional_ptr<CV2VCatalogTableCreateInfo> create_info,
-	                                                     const Identifier &table_name,
+	                                                     const Identifier &table_name, StatementType statement_type,
 	                                                     optional_ptr<const LogicalInsert> insert = nullptr);
+	//! Invokes the plan callback of an UPDATE or a DELETE, also an action of a MERGE INTO
+	void PlanRowChanges(ClientContext &context, CV2VCatalogTable &table, DUCKDB_V2_VCATALOG_TABLE_MODIFICATION kind,
+	                    StatementType statement_type, bool returning);
+	//! The statement an action planned now belongs to: MERGE INTO while a MERGE INTO plans its actions
+	StatementType PlannedStatementType(ClientContext &context, StatementType statement_type);
 	PhysicalOperator &PlanInsert(ClientContext &context, PhysicalPlanGenerator &planner, LogicalInsert &op,
 	                             optional_ptr<PhysicalOperator> plan) override;
 	PhysicalOperator &PlanDelete(ClientContext &context, PhysicalPlanGenerator &planner, LogicalDelete &op,
@@ -1386,6 +1391,8 @@ public:
 	unique_ptr<CV2UserData> transaction_state;
 	//! Held while a modification of the statement begins: the copy of a write stage begins it on any thread
 	mutex modify_begin_lock;
+	//! Set while a MERGE INTO plans its actions, so that their plan callbacks report the MERGE INTO
+	bool planning_merge = false;
 };
 
 static auto Convert(duckdb_v2_vcatalog_transaction_handle transaction) -> CV2VCatalogTransaction * {
@@ -3506,8 +3513,18 @@ static auto ConvertToFinalizeInfo(CV2VCatalogModifyInfo *info) -> duckdb_v2_vcat
 //! Backs the table modify plan info handle: the write stage an insert declares.
 class CV2VCatalogModifyPlanInfo {
 public:
-	CV2VCatalogModifyPlanInfo(ClientContext &context, optional_ptr<CV2VCatalogTableCreateInfo> create_info)
-	    : context(context), create_info(create_info) {
+	CV2VCatalogModifyPlanInfo(ClientContext &context, optional_ptr<CV2VCatalogTableCreateInfo> create_info,
+	                          DUCKDB_V2_VCATALOG_TABLE_MODIFICATION kind, StatementType statement_type, bool returning)
+	    : context(context), create_info(create_info), kind(kind), statement_type(statement_type), returning(returning) {
+	}
+
+	//! Throws unless the plan is that of an insert: only an insert writes files or overwrites rows
+	void RequireInsert(const char *function_name) const {
+		if (kind != DUCKDB_V2_VCATALOG_TABLE_MODIFICATION_INSERT) {
+			throw InvalidInputException("%s applies only to the plan of an insert, not to that of %s", function_name,
+			                            kind == DUCKDB_V2_VCATALOG_TABLE_MODIFICATION_DELETE ? "a DELETE"
+			                                                                                 : "an UPDATE");
+		}
 	}
 
 	void WriteFiles(const string &format, string path_p) {
@@ -3566,7 +3583,13 @@ public:
 	ClientContext &context;
 	//! The table a CREATE TABLE AS creates
 	optional_ptr<CV2VCatalogTableCreateInfo> create_info;
-	//! The table the rows are inserted into, created or not
+	//! What the planned modification does
+	const DUCKDB_V2_VCATALOG_TABLE_MODIFICATION kind;
+	//! The statement the modification belongs to, MERGE INTO for every action of one
+	const StatementType statement_type;
+	//! Whether the statement returns the rows it changes
+	const bool returning;
+	//! The table the rows are inserted into, created or not, or the table an UPDATE or a DELETE changes
 	string table_name;
 	//! An insert of at most this many rows writes no file: the sink receives the rows. 0 for none.
 	idx_t inline_row_limit = 0;
@@ -4596,12 +4619,13 @@ unique_ptr<CV2VCatalogModifyPlanInfo>
 CV2VirtualCatalog::PlanWriteFiles(ClientContext &context, CV2VCatalogSchema &schema,
                                   optional_ptr<CV2VCatalogTable> table,
                                   optional_ptr<CV2VCatalogTableCreateInfo> create_info, const Identifier &table_name,
-                                  optional_ptr<const LogicalInsert> insert) {
+                                  StatementType statement_type, optional_ptr<const LogicalInsert> insert) {
 	auto plan_cb = definition.modify_plan_cb;
 	if (!plan_cb) {
 		return nullptr;
 	}
-	auto info = make_uniq<CV2VCatalogModifyPlanInfo>(context, create_info);
+	auto info = make_uniq<CV2VCatalogModifyPlanInfo>(context, create_info, DUCKDB_V2_VCATALOG_TABLE_MODIFICATION_INSERT,
+	                                                 statement_type, insert && insert->return_chunk);
 	info->table_name = table_name.GetIdentifierName();
 	if (insert) {
 		info->overwrite.Set(*insert);
@@ -4618,6 +4642,28 @@ CV2VirtualCatalog::PlanWriteFiles(ClientContext &context, CV2VCatalogSchema &sch
 		return nullptr;
 	}
 	return info;
+}
+
+void CV2VirtualCatalog::PlanRowChanges(ClientContext &context, CV2VCatalogTable &table,
+                                       DUCKDB_V2_VCATALOG_TABLE_MODIFICATION kind, StatementType statement_type,
+                                       bool returning) {
+	auto plan_cb = definition.modify_plan_cb;
+	if (!plan_cb) {
+		return;
+	}
+	CV2VCatalogModifyPlanInfo info(context, nullptr, kind, statement_type, returning);
+	info.table_name = table.name.GetIdentifierName();
+	auto &transaction = GetTransaction(GetCatalogTransaction(context));
+	auto &schema = table.schema.Cast<CV2VCatalogSchema>();
+	InvokeCatalogCallback(context, [&](duckdb_v2_context_handle callback_context, duckdb_v2_error_info_handle *err) {
+		plan_cb(Convert(&info), Convert(this), Convert(&transaction), Convert(&schema),
+		        Convert(static_cast<CatalogEntry *>(&table)), callback_context, err);
+	});
+}
+
+StatementType CV2VirtualCatalog::PlannedStatementType(ClientContext &context, StatementType statement_type) {
+	auto &transaction = GetTransaction(GetCatalogTransaction(context));
+	return transaction.planning_merge ? StatementType::MERGE_INTO_STATEMENT : statement_type;
 }
 
 //! Throws unless an UPDATE or a DELETE can find the rows of `table` to change
@@ -4721,7 +4767,8 @@ PhysicalOperator &CV2VirtualCatalog::PlanInsert(ClientContext &context, Physical
 		source_columns.push_back(column.Physical().index);
 	}
 	auto &input = VerifyNotNull(planner, table, *plan, columns, source_columns);
-	auto write_stage = PlanWriteFiles(context, table.schema.Cast<CV2VCatalogSchema>(), table, nullptr, table.name, op);
+	auto write_stage = PlanWriteFiles(context, table.schema.Cast<CV2VCatalogSchema>(), table, nullptr, table.name,
+	                                  PlannedStatementType(context, StatementType::INSERT_STATEMENT), op);
 	for (auto &entry : op.overwrite_entries) {
 		// the plan callback rejects the names it does not take with its own error
 		if (!entry.column.IsValid()) {
@@ -4772,7 +4819,8 @@ PhysicalOperator &CV2VirtualCatalog::PlanCreateTableAs(ClientContext &context, P
 		clause_error.Throw();
 	}
 	CV2VCatalogTableCreateInfo create_info(context, schema, create_table);
-	auto write_stage = PlanWriteFiles(context, schema, nullptr, &create_info, create_table.GetTableName());
+	auto write_stage = PlanWriteFiles(context, schema, nullptr, &create_info, create_table.GetTableName(),
+	                                  StatementType::CREATE_STATEMENT);
 	auto &result =
 	    planner
 	        .Make<PhysicalVCatalogModify>(op.types, op.estimated_cardinality, *this,
@@ -4801,6 +4849,8 @@ PhysicalOperator &CV2VirtualCatalog::PlanDelete(ClientContext &context, Physical
 	CheckModifiable("DELETE");
 	auto &table = op.table.Cast<CV2VCatalogTable>();
 	CheckRowIdentity(table, "DELETE");
+	PlanRowChanges(context, table, DUCKDB_V2_VCATALOG_TABLE_MODIFICATION_DELETE,
+	               PlannedStatementType(context, StatementType::DELETE_STATEMENT), op.return_chunk);
 	auto &result =
 	    planner
 	        .Make<PhysicalVCatalogModify>(op.types, op.estimated_cardinality, *this,
@@ -4846,6 +4896,8 @@ PhysicalOperator &CV2VirtualCatalog::PlanUpdate(ClientContext &context, Physical
 		throw NotImplementedException("UPDATE as a delete and an insert is not supported in %s databases",
 		                              definition.name);
 	}
+	PlanRowChanges(context, table, DUCKDB_V2_VCATALOG_TABLE_MODIFICATION_UPDATE,
+	               PlannedStatementType(context, StatementType::UPDATE_STATEMENT), op.return_chunk);
 	auto &result =
 	    planner
 	        .Make<PhysicalVCatalogModify>(op.types, op.estimated_cardinality, *this,
@@ -4870,8 +4922,22 @@ PhysicalOperator &CV2VirtualCatalog::PlanMergeInto(ClientContext &context, Physi
 	CheckModifiable("MERGE INTO");
 	// A MERGE INTO tells the rows that match by their row identity, also when it only inserts
 	CheckRowIdentity(op.table.Cast<CV2VCatalogTable>(), "MERGE INTO");
-	// Each action is planned as the INSERT, UPDATE or DELETE it is
-	auto &result = Catalog::PlanMergeInto(context, planner, op, plan).Cast<PhysicalMergeInto>();
+	// Each action is planned as the INSERT, UPDATE or DELETE it is; their plan callbacks report the MERGE INTO
+	struct PlanningMerge {
+		explicit PlanningMerge(CV2VCatalogTransaction &transaction_p) : transaction(transaction_p) {
+			transaction.planning_merge = true;
+		}
+		~PlanningMerge() {
+			transaction.planning_merge = false;
+		}
+		CV2VCatalogTransaction &transaction;
+	};
+	optional_ptr<PhysicalMergeInto> merge;
+	{
+		PlanningMerge planning(GetTransaction(GetCatalogTransaction(context)));
+		merge = Catalog::PlanMergeInto(context, planner, op, plan).Cast<PhysicalMergeInto>();
+	}
+	auto &result = *merge;
 	// The actions read the rows of the plan the MERGE INTO joins, not the action sources they are planned over
 	const bool source_scans_target = ScansTable(plan, op.table);
 	for (auto &action : result.actions) {
@@ -7139,6 +7205,7 @@ DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_modify_plan_write_files(duckdb_v2_vcata
 	DUCKDB_CHECK_STR_ARG(format, format_length);
 	DUCKDB_CHECK_STR_ARG(path, path_length);
 	return WithErrorHandler(err, [&]() {
+		Convert(info)->RequireInsert("duckdb_v2_vcatalog_table_modify_plan_write_files");
 		Convert(info)->WriteFiles(duckdb::string(ConvertIdentifierName(format, format_length)),
 		                          duckdb::string(ConvertIdentifierName(path, path_length)));
 	});
@@ -7152,6 +7219,7 @@ duckdb_v2_vcatalog_table_modify_plan_set_write_option(duckdb_v2_vcatalog_table_m
 	DUCKDB_CHECK_STR_ARG(name, name_length);
 	DUCKDB_CHECK_ARG(option);
 	return WithErrorHandler(err, [&]() {
+		Convert(info)->RequireInsert("duckdb_v2_vcatalog_table_modify_plan_set_write_option");
 		Convert(info)->SetWriteOption(duckdb::string(ConvertIdentifierName(name, name_length)), *Convert(option));
 	});
 }
@@ -7164,6 +7232,7 @@ duckdb_v2_vcatalog_table_modify_plan_add_write_column(duckdb_v2_vcatalog_table_m
 	DUCKDB_CHECK_STR_ARG(name, name_length);
 	DUCKDB_CHECK_STR_ARG(expression, expression_length);
 	return WithErrorHandler(err, [&]() {
+		Convert(info)->RequireInsert("duckdb_v2_vcatalog_table_modify_plan_add_write_column");
 		Convert(info)->AddWriteColumn(duckdb::string(ConvertIdentifierName(name, name_length)),
 		                              duckdb::string(ConvertIdentifierName(expression, expression_length)));
 	});
@@ -7183,12 +7252,39 @@ duckdb_v2_vcatalog_table_modify_plan_get_table_name(duckdb_v2_vcatalog_table_mod
 	});
 }
 
+DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_modify_plan_get_kind(duckdb_v2_vcatalog_table_modify_plan_info_handle info,
+                                                              DUCKDB_V2_VCATALOG_TABLE_MODIFICATION *kind,
+                                                              duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(kind);
+	return WithErrorHandler(err, [&]() { *kind = Convert(info)->kind; });
+}
+
+DUCKDB_V2_ERROR
+duckdb_v2_vcatalog_table_modify_plan_get_statement_type(duckdb_v2_vcatalog_table_modify_plan_info_handle info,
+                                                        DUCKDB_V2_STATEMENT_TYPE *statement_type,
+                                                        duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(statement_type);
+	return WithErrorHandler(err, [&]() { *statement_type = Convert(Convert(info)->statement_type); });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_modify_plan_is_returning(duckdb_v2_vcatalog_table_modify_plan_info_handle info,
+                                                                  bool *returning, duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(returning);
+	return WithErrorHandler(err, [&]() { *returning = Convert(info)->returning; });
+}
+
 DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_modify_plan_is_overwrite(duckdb_v2_vcatalog_table_modify_plan_info_handle info,
                                                                   bool *is_overwrite,
                                                                   duckdb_v2_error_info_handle *err) {
 	DUCKDB_CHECK_ARG(info);
 	DUCKDB_CHECK_ARG(is_overwrite);
-	return WithErrorHandler(err, [&]() { *is_overwrite = Convert(info)->overwrite.is_overwrite; });
+	return WithErrorHandler(err, [&]() {
+		Convert(info)->RequireInsert("duckdb_v2_vcatalog_table_modify_plan_is_overwrite");
+		*is_overwrite = Convert(info)->overwrite.is_overwrite;
+	});
 }
 
 DUCKDB_V2_ERROR
@@ -7196,7 +7292,10 @@ duckdb_v2_vcatalog_table_modify_plan_get_overwrite_entry_count(duckdb_v2_vcatalo
                                                                idx_t *count, duckdb_v2_error_info_handle *err) {
 	DUCKDB_CHECK_ARG(info);
 	DUCKDB_CHECK_ARG(count);
-	return WithErrorHandler(err, [&]() { *count = Convert(info)->overwrite.entries.size(); });
+	return WithErrorHandler(err, [&]() {
+		Convert(info)->RequireInsert("duckdb_v2_vcatalog_table_modify_plan_get_overwrite_entry_count");
+		*count = Convert(info)->overwrite.entries.size();
+	});
 }
 
 DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_modify_plan_get_overwrite_entry(
@@ -7209,6 +7308,7 @@ DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_modify_plan_get_overwrite_entry(
 	DUCKDB_CHECK_ARG(column);
 	DUCKDB_CHECK_ARG(has_value);
 	return WithErrorHandler(err, [&]() {
+		Convert(info)->RequireInsert("duckdb_v2_vcatalog_table_modify_plan_get_overwrite_entry");
 		auto &entry = Convert(info)->overwrite.GetEntry(index);
 		SetStringOut(name, name_length, entry.name.GetIdentifierName());
 		*is_column = entry.column.IsValid();
@@ -7224,15 +7324,20 @@ duckdb_v2_vcatalog_table_modify_plan_get_overwrite_value(duckdb_v2_vcatalog_tabl
 	DUCKDB_CHECK_ARG(info);
 	DUCKDB_CHECK_ARG(value);
 	*value = nullptr;
-	return WithErrorHandler(err,
-	                        [&]() { *value = Convert(new duckdb::Value(Convert(info)->overwrite.GetValue(index))); });
+	return WithErrorHandler(err, [&]() {
+		Convert(info)->RequireInsert("duckdb_v2_vcatalog_table_modify_plan_get_overwrite_value");
+		*value = Convert(new duckdb::Value(Convert(info)->overwrite.GetValue(index)));
+	});
 }
 
 DUCKDB_V2_ERROR
 duckdb_v2_vcatalog_table_modify_plan_set_inline_row_limit(duckdb_v2_vcatalog_table_modify_plan_info_handle info,
                                                           idx_t limit, duckdb_v2_error_info_handle *err) {
 	DUCKDB_CHECK_ARG(info);
-	return WithErrorHandler(err, [&]() { Convert(info)->inline_row_limit = limit; });
+	return WithErrorHandler(err, [&]() {
+		Convert(info)->RequireInsert("duckdb_v2_vcatalog_table_modify_plan_set_inline_row_limit");
+		Convert(info)->inline_row_limit = limit;
+	});
 }
 
 DUCKDB_V2_ERROR
@@ -7241,8 +7346,10 @@ duckdb_v2_vcatalog_table_modify_plan_set_order_by(duckdb_v2_vcatalog_table_modif
                                                   duckdb_v2_error_info_handle *err) {
 	DUCKDB_CHECK_ARG(info);
 	DUCKDB_CHECK_STR_ARG(order_by, order_by_length);
-	return WithErrorHandler(
-	    err, [&]() { Convert(info)->SetOrderBy(duckdb::string(ConvertIdentifierName(order_by, order_by_length))); });
+	return WithErrorHandler(err, [&]() {
+		Convert(info)->RequireInsert("duckdb_v2_vcatalog_table_modify_plan_set_order_by");
+		Convert(info)->SetOrderBy(duckdb::string(ConvertIdentifierName(order_by, order_by_length)));
+	});
 }
 
 //----------------------------------------------------------------------------------------------------------------------

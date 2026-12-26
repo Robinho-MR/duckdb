@@ -1,6 +1,7 @@
 #include "test_capi_v2.hpp"
 #include "test_helpers.hpp"
 
+#include <algorithm>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -76,6 +77,12 @@ struct FileStore {
 	//! What the begin callback saw when it set a generic option, or a path without a write stage
 	std::string begin_generic_option_error;
 	bool begin_path_without_stage_failed = false;
+	//! What the plan callback saw of each UPDATE and DELETE: "<kind> <statement> <returning>"
+	std::vector<std::string> row_changes;
+	//! Whether the write and overwrite functions failed for every UPDATE and DELETE
+	bool row_change_writes_refused = true;
+	//! Whether the plan callback refuses updates and deletes
+	bool refuse_row_changes = false;
 };
 
 struct CatalogState {
@@ -364,6 +371,54 @@ std::string DescribeCreateColumns(duckdb_v2_vcatalog_table_create_info_handle cr
 	return result;
 }
 
+// An UPDATE or a DELETE: the plan callback reports what it is, and can only refuse it
+void PlanRowChanges(duckdb_v2_vcatalog_table_modify_plan_info_handle info, FileStore &store,
+                    DUCKDB_V2_VCATALOG_TABLE_MODIFICATION kind, duckdb_v2_error_info_handle *err) {
+	auto statement_type = DUCKDB_V2_STATEMENT_TYPE_INVALID;
+	bool returning = false;
+	if (duckdb_v2_vcatalog_table_modify_plan_get_statement_type(info, &statement_type, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_vcatalog_table_modify_plan_is_returning(info, &returning, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	auto fails = [](DUCKDB_V2_ERROR rc, duckdb_v2_error_info_handle &call_err) {
+		const char *text = nullptr;
+		idx_t text_length = 0;
+		auto refused =
+		    rc == DUCKDB_V2_ERROR_INPUT_INVALID && call_err &&
+		    duckdb_v2_error_info_get_text(call_err, &text, &text_length) == DUCKDB_V2_ERROR_NONE &&
+		    std::string(text, text_length).find("applies only to the plan of an insert") != std::string::npos;
+		duckdb_v2_error_info_destroy(&call_err);
+		return refused;
+	};
+	std::string_view parquet = "parquet";
+	std::string_view path = "unused.parquet";
+	duckdb_v2_error_info_handle write_err = nullptr;
+	auto writes_refused = fails(duckdb_v2_vcatalog_table_modify_plan_write_files(info, parquet.data(), parquet.size(),
+	                                                                             path.data(), path.size(), &write_err),
+	                            write_err);
+	bool is_overwrite = false;
+	duckdb_v2_error_info_handle overwrite_err = nullptr;
+	writes_refused =
+	    fails(duckdb_v2_vcatalog_table_modify_plan_is_overwrite(info, &is_overwrite, &overwrite_err), overwrite_err) &&
+	    writes_refused;
+	duckdb_v2_error_info_handle limit_err = nullptr;
+	writes_refused = fails(duckdb_v2_vcatalog_table_modify_plan_set_inline_row_limit(info, 1, &limit_err), limit_err) &&
+	                 writes_refused;
+	std::string kind_name = kind == DUCKDB_V2_VCATALOG_TABLE_MODIFICATION_DELETE ? "DELETE" : "UPDATE";
+	std::string statement_name = statement_type == DUCKDB_V2_STATEMENT_TYPE_MERGE_INTO ? "MERGE_INTO"
+	                             : statement_type == DUCKDB_V2_STATEMENT_TYPE_DELETE   ? "DELETE"
+	                             : statement_type == DUCKDB_V2_STATEMENT_TYPE_UPDATE   ? "UPDATE"
+	                                                                                   : "OTHER";
+	std::lock_guard<std::mutex> guard(store.lock);
+	store.row_changes.push_back(kind_name + " " + statement_name + " " + (returning ? "true" : "false"));
+	store.row_change_writes_refused = store.row_change_writes_refused && writes_refused;
+	if (store.refuse_row_changes) {
+		auto text = "vfiles refuses " + kind_name + " in " + statement_name;
+		duckdb_v2_error_info_set_code(*err, DUCKDB_V2_ERROR_QUERY_NOT_IMPLEMENTED);
+		duckdb_v2_error_info_set_text(*err, text.data(), text.size());
+	}
+}
+
 void ModifyPlan(duckdb_v2_vcatalog_table_modify_plan_info_handle info, duckdb_v2_vcatalog_database_handle database,
                 duckdb_v2_vcatalog_transaction_handle, duckdb_v2_vcatalog_schema_handle schema,
                 duckdb_v2_vcatalog_entry_handle table, duckdb_v2_context_handle context,
@@ -376,6 +431,14 @@ void ModifyPlan(duckdb_v2_vcatalog_table_modify_plan_info_handle info, duckdb_v2
 		return;
 	}
 	auto &store = *state->store;
+	auto kind = DUCKDB_V2_VCATALOG_TABLE_MODIFICATION_INSERT;
+	if (duckdb_v2_vcatalog_table_modify_plan_get_kind(info, &kind, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	if (kind != DUCKDB_V2_VCATALOG_TABLE_MODIFICATION_INSERT) {
+		PlanRowChanges(info, store, kind, err);
+		return;
+	}
 	PlanMode mode;
 	std::string path;
 	{
@@ -1174,6 +1237,64 @@ TEST_CASE("V2 vcatalog write files: a NULL in a NOT NULL column fails before the
 		REQUIRE(CountFiles(f, dir) == 0);
 	}
 	REQUIRE(f.store.files.empty());
+}
+
+TEST_CASE("V2 vcatalog write files: the plan callback sees updates and deletes", "[capi_v2][vcatalog]") {
+	FilesFixture f;
+	f.Use(PlanMode::ROWS, std::string());
+
+	SECTION("plain EXPLAIN plans the change, so a refusal fails it") {
+		f.store.refuse_row_changes = true;
+		REQUIRE(ErrorText(f.fx.conn, "EXPLAIN DELETE FROM db.events WHERE id = 1")
+		            .find("vfiles refuses DELETE in "
+		                  "DELETE") != std::string::npos);
+		REQUIRE(ErrorText(f.fx.conn, "EXPLAIN UPDATE db.events SET val = 2").find("vfiles refuses UPDATE in UPDATE") !=
+		        std::string::npos);
+		REQUIRE(f.store.row_changes == std::vector<std::string> {"DELETE DELETE false", "UPDATE UPDATE false"});
+		REQUIRE(f.store.row_change_writes_refused);
+		// the insert part of the callback never sees an update or a delete
+		REQUIRE(f.store.plans == 0);
+	}
+
+	SECTION("RETURNING is reported") {
+		REQUIRE(RunSql(f.fx.conn, "EXPLAIN DELETE FROM db.events RETURNING id") == DUCKDB_V2_ERROR_NONE);
+		REQUIRE(RunSql(f.fx.conn, "EXPLAIN UPDATE db.events SET val = 2 RETURNING id") == DUCKDB_V2_ERROR_NONE);
+		REQUIRE(f.store.row_changes == std::vector<std::string> {"DELETE DELETE true", "UPDATE UPDATE true"});
+	}
+
+	SECTION("the update and delete actions of MERGE INTO report MERGE INTO") {
+		REQUIRE(RunSql(f.fx.conn,
+		               "EXPLAIN MERGE INTO db.events USING (SELECT range AS id FROM range(4)) s ON "
+		               "events.id = s.id WHEN MATCHED AND s.id = 1 THEN UPDATE SET val = 2 WHEN MATCHED "
+		               "THEN DELETE WHEN NOT MATCHED THEN INSERT VALUES (s.id, 'm', 1)") == DUCKDB_V2_ERROR_NONE);
+		auto changes = f.store.row_changes;
+		std::sort(changes.begin(), changes.end());
+		REQUIRE(changes == std::vector<std::string> {"DELETE MERGE_INTO false", "UPDATE MERGE_INTO false"});
+		REQUIRE(f.store.plans == 1);
+	}
+
+	SECTION("an insert-only MERGE INTO plans no row changes") {
+		REQUIRE(RunSql(f.fx.conn,
+		               "EXPLAIN MERGE INTO db.events USING (SELECT range AS id FROM range(4)) s ON "
+		               "events.id = s.id WHEN NOT MATCHED THEN INSERT VALUES (s.id, 'm', 1)") == DUCKDB_V2_ERROR_NONE);
+		REQUIRE(f.store.row_changes.empty());
+		REQUIRE(f.store.plans == 1);
+	}
+
+	SECTION("a refused MERGE INTO leaves later statements their own type") {
+		f.store.refuse_row_changes = true;
+		REQUIRE(ErrorText(f.fx.conn, "EXPLAIN MERGE INTO db.events USING (SELECT 1 AS id) s ON events.id = s.id WHEN "
+		                             "MATCHED THEN DELETE")
+		            .find("vfiles refuses DELETE in MERGE_INTO") != std::string::npos);
+		f.store.refuse_row_changes = false;
+		REQUIRE(RunSql(f.fx.conn, "EXPLAIN DELETE FROM db.events") == DUCKDB_V2_ERROR_NONE);
+		REQUIRE(f.store.row_changes.back() == "DELETE DELETE false");
+	}
+
+	// The plan getters check their arguments
+	REQUIRE(duckdb_v2_vcatalog_table_modify_plan_get_kind(nullptr, nullptr, nullptr) != DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_vcatalog_table_modify_plan_get_statement_type(nullptr, nullptr, nullptr) != DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_vcatalog_table_modify_plan_is_returning(nullptr, nullptr, nullptr) != DUCKDB_V2_ERROR_NONE);
 }
 
 TEST_CASE("V2 vcatalog write files: errors of the write stage fail the statement", "[capi_v2][vcatalog]") {

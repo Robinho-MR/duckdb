@@ -4,6 +4,7 @@
 #include "test_cpp_api.hpp"
 #include "test_helpers.hpp"
 
+#include <algorithm>
 #include <map>
 #include <memory>
 #include <string>
@@ -13,7 +14,8 @@
 // Stable C++ API tests: a VirtualCatalog whose inserts write parquet files.
 // PlanModification and PlanCreateTableAs declare the write stage, and the
 // modification receives the files through SinkInput::GetWrittenFiles. The
-// files are read back with read_parquet and parquet_metadata.
+// files are read back with read_parquet and parquet_metadata. PlanRowChanges
+// sees the updates and deletes, and can refuse them before they run.
 // ---------------------------------------------------------------------------
 
 namespace {
@@ -39,6 +41,10 @@ struct LakeObserved {
 	std::string plan_table_name;
 	//! The ids of the rows the sink received as rows, within the inline row limit
 	std::vector<int64_t> held_ids;
+	//! What PlanRowChanges saw: "<kind> <statement> <returning> <table>" per call
+	std::vector<std::string> row_changes;
+	//! Whether PlanRowChanges refuses the statement
+	bool refuse_row_changes = false;
 };
 LakeObserved lake_observed;
 
@@ -129,6 +135,21 @@ public:
 		std::vector<std::pair<std::string, Value>> field_ids;
 		field_ids.emplace_back("id", Value::Create(factory, int32_t(1)));
 		input.SetWriteOption("FIELD_IDS", Value::CreateStruct(factory, field_ids));
+	}
+
+	void PlanRowChanges(RowChangesPlanInput &input) override {
+		auto kind = input.GetKind() == Modification::DELETE_ROWS ? "DELETE" : "UPDATE";
+		REQUIRE(input.GetKind() != Modification::INSERT_ROWS);
+		auto statement = input.GetStatementType() == StatementType::MERGE_INTO ? "MERGE_INTO"
+		                 : input.GetStatementType() == StatementType::DELETE   ? "DELETE"
+		                 : input.GetStatementType() == StatementType::UPDATE   ? "UPDATE"
+		                                                                       : "OTHER";
+		lake_observed.row_changes.push_back(std::string(kind) + " " + statement + " " +
+		                                    (input.IsReturning() ? "true" : "false") + " " +
+		                                    std::string(input.GetTableName()));
+		if (lake_observed.refuse_row_changes) {
+			throw NotImplementedException(std::string("Lake refuses ") + kind + " in " + statement);
+		}
 	}
 
 	std::unique_ptr<VirtualTableModification> BeginModification(ModifyBeginInput &input) override;
@@ -361,6 +382,8 @@ TEST_CASE("Stable C++API: virtual catalog inserts write files", "[cpp_api][cpp_a
 		REQUIRE(lake_observed.files.size() == 1);
 		REQUIRE(lake_observed.files[0].row_count == 5);
 		REQUIRE(lake_observed.files[0].partition_keys.at("part") == "merged");
+		// an insert-only MERGE INTO plans no row changes
+		REQUIRE(lake_observed.row_changes.empty());
 	}
 
 	SECTION("CREATE TABLE AS plans on the schema, before the table exists") {
@@ -447,5 +470,69 @@ TEST_CASE("Stable C++API: virtual catalog inserts write files", "[cpp_api][cpp_a
 		REQUIRE_THROWS_WITH(conn.Execute("INSERT INTO lake.broken VALUES (1)").Drain(),
 		                    Catch::Contains("no_such_format"));
 		REQUIRE(lake_observed.live_modifications == 0);
+	}
+}
+
+TEST_CASE("Stable C++API: virtual catalog plans updates and deletes", "[cpp_api][cpp_api_vcatalog]") {
+	lake_observed = LakeObserved();
+	lake_root = duckdb::TestCreatePath("cpp_vcatalog_lake_row_changes");
+	duckdb::TestCreateDirectory(lake_root);
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	auto catalog = VirtualCatalog::Create<LakeDatabase>(conn.GetFactory(), "vlake");
+	conn.Register(catalog);
+	conn.Execute("ATTACH 'x' AS lake (TYPE vlake)").Drain();
+
+	SECTION("plain EXPLAIN plans the change, so a refusal fails it") {
+		lake_observed.refuse_row_changes = true;
+		REQUIRE_THROWS_WITH(conn.Execute("EXPLAIN DELETE FROM lake.events WHERE id = 1").Drain(),
+		                    Catch::Contains("Lake refuses DELETE in DELETE"));
+		REQUIRE_THROWS_WITH(conn.Execute("EXPLAIN UPDATE lake.events SET part = 'x'").Drain(),
+		                    Catch::Contains("Lake refuses UPDATE in UPDATE"));
+		REQUIRE(lake_observed.row_changes ==
+		        std::vector<std::string> {"DELETE DELETE false events", "UPDATE UPDATE false events"});
+		// PlanModification never sees an update or a delete
+		REQUIRE(lake_observed.plans == 0);
+	}
+
+	SECTION("a change that is not refused plans and runs") {
+		conn.Execute("EXPLAIN DELETE FROM lake.events WHERE id = 1").Drain();
+		conn.Execute("UPDATE lake.events SET part = 'x' WHERE id = 1").Drain();
+		REQUIRE(lake_observed.row_changes ==
+		        std::vector<std::string> {"DELETE DELETE false events", "UPDATE UPDATE false events"});
+		REQUIRE(lake_observed.plans == 0);
+	}
+
+	SECTION("RETURNING is reported") {
+		conn.Execute("EXPLAIN DELETE FROM lake.events RETURNING id").Drain();
+		conn.Execute("EXPLAIN UPDATE lake.events SET part = 'x' RETURNING id").Drain();
+		REQUIRE(lake_observed.row_changes ==
+		        std::vector<std::string> {"DELETE DELETE true events", "UPDATE UPDATE true events"});
+	}
+
+	SECTION("the update and delete actions of MERGE INTO report MERGE INTO") {
+		conn.Execute("EXPLAIN MERGE INTO lake.events USING (SELECT range AS id FROM range(5)) s ON events.id = s.id "
+		             "WHEN MATCHED AND s.id = 1 THEN UPDATE SET part = 'u' WHEN MATCHED THEN DELETE "
+		             "WHEN NOT MATCHED THEN INSERT VALUES (s.id, 'merged')")
+		    .Drain();
+		auto changes = lake_observed.row_changes;
+		std::sort(changes.begin(), changes.end());
+		REQUIRE(changes ==
+		        std::vector<std::string> {"DELETE MERGE_INTO false events", "UPDATE MERGE_INTO false events"});
+		// the insert action is planned as an insert
+		REQUIRE(lake_observed.plans == 1);
+	}
+
+	SECTION("a refused MERGE INTO leaves later statements their own type") {
+		lake_observed.refuse_row_changes = true;
+		REQUIRE_THROWS_WITH(conn.Execute("EXPLAIN MERGE INTO lake.events USING (SELECT 1 AS id) s ON events.id = s.id "
+		                                 "WHEN MATCHED THEN UPDATE SET part = 'u'")
+		                        .Drain(),
+		                    Catch::Contains("Lake refuses UPDATE in MERGE_INTO"));
+		REQUIRE_THROWS_WITH(conn.Execute("EXPLAIN DELETE FROM lake.events").Drain(),
+		                    Catch::Contains("Lake refuses DELETE in DELETE"));
+		lake_observed.refuse_row_changes = false;
+		conn.Execute("EXPLAIN UPDATE lake.events SET part = 'x'").Drain();
+		REQUIRE(lake_observed.row_changes.back() == "UPDATE UPDATE false events");
 	}
 }

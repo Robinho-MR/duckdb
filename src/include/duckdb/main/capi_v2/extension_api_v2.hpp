@@ -2903,6 +2903,9 @@ typedef struct {
 	 duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_table_modify_begin_is_overwrite)
 	(duckdb_v2_vcatalog_table_modify_begin_info_handle info, bool *is_overwrite, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_table_modify_plan_get_kind)
+	(duckdb_v2_vcatalog_table_modify_plan_info_handle info, DUCKDB_V2_VCATALOG_TABLE_MODIFICATION *kind,
+	 duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_table_modify_plan_get_overwrite_entry)
 	(duckdb_v2_vcatalog_table_modify_plan_info_handle info, idx_t index, const char **name, idx_t *name_length,
 	 bool *is_column, idx_t *column, bool *has_value, duckdb_v2_error_info_handle *err);
@@ -2911,8 +2914,13 @@ typedef struct {
 	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_table_modify_plan_get_overwrite_value)
 	(duckdb_v2_vcatalog_table_modify_plan_info_handle info, idx_t index, duckdb_v2_value_handle *value,
 	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_table_modify_plan_get_statement_type)
+	(duckdb_v2_vcatalog_table_modify_plan_info_handle info, DUCKDB_V2_STATEMENT_TYPE *statement_type,
+	 duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_table_modify_plan_is_overwrite)
 	(duckdb_v2_vcatalog_table_modify_plan_info_handle info, bool *is_overwrite, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_table_modify_plan_is_returning)
+	(duckdb_v2_vcatalog_table_modify_plan_info_handle info, bool *returning, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_view_create_get_column_count)
 	(duckdb_v2_vcatalog_view_create_info_handle info, idx_t *count, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_view_create_get_column_name)
@@ -4206,13 +4214,17 @@ inline duckdb_ext_api_v2 CreateAPIv2(void) {
 	result.duckdb_v2_vcatalog_table_modify_begin_get_overwrite_value =
 	    duckdb_v2_vcatalog_table_modify_begin_get_overwrite_value;
 	result.duckdb_v2_vcatalog_table_modify_begin_is_overwrite = duckdb_v2_vcatalog_table_modify_begin_is_overwrite;
+	result.duckdb_v2_vcatalog_table_modify_plan_get_kind = duckdb_v2_vcatalog_table_modify_plan_get_kind;
 	result.duckdb_v2_vcatalog_table_modify_plan_get_overwrite_entry =
 	    duckdb_v2_vcatalog_table_modify_plan_get_overwrite_entry;
 	result.duckdb_v2_vcatalog_table_modify_plan_get_overwrite_entry_count =
 	    duckdb_v2_vcatalog_table_modify_plan_get_overwrite_entry_count;
 	result.duckdb_v2_vcatalog_table_modify_plan_get_overwrite_value =
 	    duckdb_v2_vcatalog_table_modify_plan_get_overwrite_value;
+	result.duckdb_v2_vcatalog_table_modify_plan_get_statement_type =
+	    duckdb_v2_vcatalog_table_modify_plan_get_statement_type;
 	result.duckdb_v2_vcatalog_table_modify_plan_is_overwrite = duckdb_v2_vcatalog_table_modify_plan_is_overwrite;
+	result.duckdb_v2_vcatalog_table_modify_plan_is_returning = duckdb_v2_vcatalog_table_modify_plan_is_returning;
 	result.duckdb_v2_vcatalog_view_create_get_column_count = duckdb_v2_vcatalog_view_create_get_column_count;
 	result.duckdb_v2_vcatalog_view_create_get_column_name = duckdb_v2_vcatalog_view_create_get_column_name;
 	result.duckdb_v2_vcatalog_view_create_get_column_type = duckdb_v2_vcatalog_view_create_get_column_type;
