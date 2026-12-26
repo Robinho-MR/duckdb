@@ -16319,6 +16319,31 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_scalar_function_stats_propagate_monotone_
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 /*!
+ * Replaces the call with one of its arguments, for a call the statistics of its arguments show to be a no-op, e.g.
+ * `abs(x)` where `x` cannot be negative.
+ *
+ * The argument must already have the call's return type, exactly: when it does not, this fails with
+ * `ERROR_INPUT_INVALID` and the call is kept. Once the callback returns successfully, the call is removed from the plan
+ * and the argument's expression takes its place, so the exec callback no longer runs for it, and the result statistics
+ * become the argument's, discarding whatever the callback set on them. Where the engine computes statistics without
+ * planning, e.g. to prune row groups by a filter, only the statistics change. Calling this again replaces the index
+ * chosen before. If the callback fails, nothing is replaced.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The stats info handle.
+ * @param index The index of the argument that takes the place of the call.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_scalar_function_stats_replace_with_argument(
+    duckdb_v2_scalar_function_stats_info_handle info, idx_t index, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
  * Registers the scalar function, making it available for use in SQL queries.
  *
  * The function is registered on the connection's database, visible to every connection, in the connection's

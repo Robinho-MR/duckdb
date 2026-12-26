@@ -516,6 +516,86 @@ TEST_CASE("V2 stats: a failing stats callback fails the query", "[capi_v2][stats
 	REQUIRE(message.find("stats callback failed on purpose") != std::string::npos);
 }
 
+namespace {
+
+// stats_noop(x INTEGER, y BIGINT) -> INTEGER: writes 7 into every row, but its stats callback replaces the call with x.
+struct ReplaceObserved {
+	DUCKDB_V2_ERROR wrong_type_rc = DUCKDB_V2_ERROR_NONE;
+	DUCKDB_V2_ERROR out_of_range_rc = DUCKDB_V2_ERROR_NONE;
+	bool fail_after_replacing = false;
+};
+
+ReplaceObserved g_replace_observed;
+
+void StatsReplaceCb(duckdb_v2_scalar_function_stats_info_handle info, duckdb_v2_context_handle,
+                    duckdb_v2_error_info_handle *err) {
+	g_replace_observed.wrong_type_rc = duckdb_v2_scalar_function_stats_replace_with_argument(info, 1, nullptr);
+	g_replace_observed.out_of_range_rc = duckdb_v2_scalar_function_stats_replace_with_argument(info, 2, nullptr);
+	if (duckdb_v2_scalar_function_stats_replace_with_argument(info, 0, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	if (g_replace_observed.fail_after_replacing) {
+		StatsFail(err, "replacing stats callback failed on purpose");
+	}
+}
+
+void RegisterStatsReplace(duckdb_v2_connection_handle conn, StatsMode *mode) {
+	auto integer = MakeType(FactoryOf(conn), DUCKDB_V2_LOGICAL_TYPE_ID_INTEGER);
+	auto bigint = MakeType(FactoryOf(conn), DUCKDB_V2_LOGICAL_TYPE_ID_BIGINT);
+	duckdb_v2_scalar_function_handle function = nullptr;
+	REQUIRE(duckdb_v2_scalar_function_create(FactoryOf(conn), &function, nullptr) == DUCKDB_V2_ERROR_NONE);
+	std::string_view name = "stats_noop";
+	REQUIRE(duckdb_v2_scalar_function_set_name(function, name.data(), name.size(), nullptr) == DUCKDB_V2_ERROR_NONE);
+
+	duckdb_v2_function_signature_handle sig = nullptr;
+	REQUIRE(duckdb_v2_scalar_function_get_signature(function, &sig, nullptr) == DUCKDB_V2_ERROR_NONE);
+	std::string_view x = "x";
+	std::string_view y = "y";
+	REQUIRE(duckdb_v2_function_signature_add_parameter(sig, x.data(), x.size(), integer, nullptr,
+	                                                   DUCKDB_V2_FUNCTION_PARAMETER_KIND_STANDARD,
+	                                                   nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_function_signature_add_parameter(sig, y.data(), y.size(), bigint, nullptr,
+	                                                   DUCKDB_V2_FUNCTION_PARAMETER_KIND_STANDARD,
+	                                                   nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_function_signature_set_return_type(sig, integer, nullptr) == DUCKDB_V2_ERROR_NONE);
+
+	duckdb_v2_opaque user_data = {mode, nullptr, nullptr};
+	REQUIRE(duckdb_v2_scalar_function_set_user_data(function, &user_data, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_scalar_function_set_exec_callback(function, StatsScalarExecCb, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_scalar_function_set_stats_callback(function, StatsReplaceCb, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_connection_register_scalar_function(conn, function, nullptr) == DUCKDB_V2_ERROR_NONE);
+	duckdb_v2_scalar_function_destroy(&function);
+	duckdb_v2_logical_type_destroy(&bigint);
+	duckdb_v2_logical_type_destroy(&integer);
+}
+
+} // namespace
+
+TEST_CASE("V2 stats: a stats callback replaces the call with an argument", "[capi_v2][stats]") {
+	EnvFixture fx;
+	StatsCreateTables(fx.conn);
+	static StatsMode untouched;
+	RegisterStatsReplace(fx.conn, &untouched);
+
+	// replaced, the call sums i (0 + 1 + 2), not three 7s
+	g_replace_observed = {};
+	REQUIRE(StatsQueryI64(fx.conn, "SELECT sum(stats_noop(i, 1))::BIGINT FROM t") == 3);
+	// the BIGINT argument does not have the INTEGER return type, and there is no argument 2
+	REQUIRE(g_replace_observed.wrong_type_rc == DUCKDB_V2_ERROR_INPUT_INVALID);
+	REQUIRE(g_replace_observed.out_of_range_rc == DUCKDB_V2_ERROR_INPUT_INVALID);
+	// a NULL argument stays NULL in the replacement: 1 + 3, not three 7s
+	REQUIRE(StatsQueryI64(fx.conn, "SELECT sum(stats_noop(i, 1))::BIGINT FROM tn") == 4);
+	// a filter pushed into the scan is computed on a copy: only its statistics change, so exec still writes 7s
+	REQUIRE(StatsQueryI64(fx.conn, "SELECT count(*) FROM tn WHERE stats_noop(i, 1) IS NULL") == 0);
+
+	// a failing callback replaces nothing and fails the query
+	g_replace_observed = {};
+	g_replace_observed.fail_after_replacing = true;
+	auto message = StatsQueryError(fx.conn, "SELECT stats_noop(i, 1) FROM t");
+	REQUIRE(message.find("replacing stats callback failed on purpose") != std::string::npos);
+	g_replace_observed.fail_after_replacing = false;
+}
+
 // ---------------------------------------------------------------------------
 // Aggregate
 // ---------------------------------------------------------------------------

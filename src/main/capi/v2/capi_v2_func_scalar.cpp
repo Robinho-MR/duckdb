@@ -5,6 +5,7 @@
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_entry/scalar_function_catalog_entry.hpp"
 #include "duckdb/common/limits.hpp"
+#include "duckdb/common/optional_idx.hpp"
 #include "duckdb/common/vector/flat_vector.hpp"
 #include "duckdb/function/function_binder.hpp"
 #include "duckdb/optimizer/statistics_propagator.hpp"
@@ -190,6 +191,8 @@ public:
 	//! What the engine's own propagation reads
 	optional_ptr<ClientContext> context;
 	optional_ptr<FunctionStatisticsInput> input;
+	//! The argument that takes the place of the call
+	optional_idx replacement_argument;
 };
 
 static auto Convert(duckdb_v2_scalar_function_stats_info_handle info) -> CV2ScalarStatsInfo * {
@@ -460,6 +463,14 @@ static auto CV2ScalarStats(ClientContext &context, FunctionStatisticsInput &inpu
 		err.ThrowAsException();
 	}
 
+	if (args.replacement_argument.IsValid()) {
+		const auto index = args.replacement_argument.GetIndex();
+		auto argument_stats = input.child_stats[index].ToUnique();
+		if (input.expr_ptr) {
+			*input.expr_ptr = std::move(input.expr.GetChildrenMutable()[index]);
+		}
+		return argument_stats;
+	}
 	return result.ToUnique();
 }
 
@@ -1010,6 +1021,26 @@ duckdb_v2_scalar_function_stats_propagate_monotone_bounds(duckdb_v2_scalar_funct
 			stats_info.result_stats.GetMutableStats("duckdb_v2_scalar_function_stats_propagate_monotone_bounds") =
 			    std::move(*bounds);
 		}
+	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_scalar_function_stats_replace_with_argument(duckdb_v2_scalar_function_stats_info_handle info,
+                                                                      idx_t index, duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	return WithErrorHandler(err, [&]() {
+		auto &stats_info = *Convert(info);
+		const auto &call = stats_info.input->expr;
+		if (index >= call.GetChildren().size()) {
+			throw duckdb::InvalidInputException("Argument index %llu is out of range for a call with %llu arguments",
+			                                    index, call.GetChildren().size());
+		}
+		const auto &argument_type = call.GetChildren()[index]->GetReturnType();
+		if (argument_type != call.GetReturnType()) {
+			throw duckdb::InvalidInputException("Argument %llu has type %s, but the call returns %s: it cannot replace "
+			                                    "the call",
+			                                    index, argument_type.ToString(), call.GetReturnType().ToString());
+		}
+		stats_info.replacement_argument = index;
 	});
 }
 
