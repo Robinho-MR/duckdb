@@ -10,6 +10,8 @@
 #include "duckdb/optimizer/statistics_propagator.hpp"
 #include "duckdb/parser/parsed_data/create_scalar_function_info.hpp"
 #include "duckdb/planner/binder.hpp"
+#include "duckdb/planner/expression/bound_cast_expression.hpp"
+#include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
 
 namespace duckdb::capiv2 {
@@ -116,6 +118,18 @@ public:
 	//! The function the callback replaced the call with, if any
 	optional<string> replacement_name;
 	vector<idx_t> replacement_args;
+	//! The constant the callback replaced the call with, if any
+	optional<Value> replacement_constant;
+	//! The argument, and the type to cast it to, the callback replaced the call with, if any
+	optional<pair<idx_t, LogicalType>> replacement_cast;
+
+	//! A call is replaced at most once
+	void CheckNotReplaced() const {
+		if (replacement_name || replacement_constant || replacement_cast) {
+			throw InvalidInputException("The scalar function call being bound was already replaced: a bind callback "
+			                            "replaces its call at most once");
+		}
+	}
 };
 
 static auto Convert(duckdb_v2_scalar_function_bind_info_handle info) -> CV2BindInfo * {
@@ -344,6 +358,21 @@ static auto CV2ScalarBind(BindScalarFunctionInput &input) -> unique_ptr<Function
 	if (result_info.replacement_name) {
 		return CV2ScalarReplaceCall(input, info.schema, *result_info.replacement_name, result_info.replacement_args,
 		                            result_info.stability);
+	}
+	if (result_info.replacement_constant) {
+		return CV2ScalarUseReplacement(input, make_uniq<BoundConstantExpression>(*result_info.replacement_constant),
+		                               result_info.stability);
+	}
+	if (result_info.replacement_cast) {
+		auto &arguments = input.GetArguments();
+		auto index = result_info.replacement_cast->first;
+		auto &type = result_info.replacement_cast->second;
+		if (index >= arguments.size()) {
+			throw InvalidInputException("Argument index %llu of the replacement cast is out of range", index);
+		}
+		auto cast = BoundCastExpression::AddCastToType(input.GetClientContext(), arguments[index]->Copy(), type);
+		return CV2ScalarUseReplacement(input, Expression::PreserveReturnType(type, std::move(cast)),
+		                               result_info.stability);
 	}
 
 	return result;
@@ -832,8 +861,43 @@ DUCKDB_V2_ERROR duckdb_v2_scalar_function_bind_replace_call(duckdb_v2_scalar_fun
 			throw duckdb::InvalidInputException("The name of the replacement function cannot be empty");
 		}
 		auto &bind_info = *Convert(info);
+		bind_info.CheckNotReplaced();
 		bind_info.replacement_name = duckdb::string(function_name);
 		bind_info.replacement_args.assign(arg_indices, arg_indices + arg_count);
+	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_scalar_function_bind_replace_with_constant(duckdb_v2_scalar_function_bind_info_handle info,
+                                                                     duckdb_v2_value_handle value,
+                                                                     duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(value);
+	return WithErrorHandler(err, [&]() {
+		auto &bind_info = *Convert(info);
+		bind_info.CheckNotReplaced();
+		bind_info.replacement_constant = *Convert(value);
+	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_scalar_function_bind_replace_with_cast(duckdb_v2_scalar_function_bind_info_handle info,
+                                                                 idx_t index, duckdb_v2_logical_type_handle type,
+                                                                 duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(type);
+	return WithErrorHandler(err, [&]() {
+		auto &bind_info = *Convert(info);
+		if (index >= bind_info.arg_count) {
+			throw duckdb::InvalidInputException("Argument index %llu of the replacement cast is out of range for a "
+			                                    "call with %llu arguments",
+			                                    index, bind_info.arg_count);
+		}
+		auto type_ref = Convert(type);
+		auto &target = *type_ref;
+		if (target.id() == duckdb::LogicalTypeId::ANY || target.id() == duckdb::LogicalTypeId::INVALID) {
+			throw duckdb::InvalidInputException("A call cannot be replaced with a cast to %s", target.ToString());
+		}
+		bind_info.CheckNotReplaced();
+		bind_info.replacement_cast = duckdb::make_pair(index, target);
 	});
 }
 

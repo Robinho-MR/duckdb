@@ -4382,8 +4382,15 @@ public:
 		/// Replaces this call, once the callback returns, with a call of the function `name` of the function's schema
 		/// on the arguments at `arg_indices`, in that order. The replacement's overload is chosen by the argument
 		/// types, and its return type, bind data and properties replace this call's. The bind data set here is
-		/// discarded.
+		/// discarded. A call is replaced at most once: `ReplaceCall`, `ReplaceWithConstant` and `ReplaceWithCast` throw
+		/// when the call was replaced already.
 		auto ReplaceCall(const std::string &name, const std::vector<idx_t> &arg_indices) -> void;
+		/// Replaces this call, once the callback returns, with the constant `value`, e.g. for a function whose result
+		/// follows from the types of its arguments. The return type is the value's; the call is not executed.
+		auto ReplaceWithConstant(const Value &value) -> void;
+		/// Replaces this call, once the callback returns, with the argument at `index` cast to `type`, as
+		/// `CAST(argument AS type)`. The return type is `type`.
+		auto ReplaceWithCast(idx_t index, const LogicalType &type) -> void;
 
 	private:
 		BindInput(void *args, void *result, void *context) : FunctionBindInput(args, context), result(result) {
