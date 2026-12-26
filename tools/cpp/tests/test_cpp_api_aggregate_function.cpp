@@ -650,3 +650,122 @@ TEST_CASE("Stable C++API: aggregate states keep their strings in the state arena
 	                                    "FROM strs WINDOW w AS (ORDER BY r ROWS UNBOUNDED PRECEDING)) "
 	                                    "WHERE a IS DISTINCT FROM m")) == std::vector<int64_t> {0});
 }
+
+namespace {
+
+// cpp_arena_distinct(BIGINT) -> BIGINT counts distinct values in a std::unordered_map kept in the state arena.
+using ArenaDistinctSet = std::unordered_map<int64_t, bool, std::hash<int64_t>, std::equal_to<int64_t>,
+                                            ArenaStlAllocator<std::pair<const int64_t, bool>>>;
+
+struct ArenaDistinctState {
+	ArenaDistinctSet *values;
+};
+
+ArenaDistinctSet *NewArenaDistinctSet(Arena &arena) {
+	auto memory = arena.AllocateAligned(sizeof(ArenaDistinctSet), alignof(ArenaDistinctSet));
+	return new (memory) ArenaDistinctSet(ArenaStlAllocator<std::pair<const int64_t, bool>>(arena));
+}
+
+void ArenaDistinctSize(AggregateFunction::SizeInput &input) {
+	input.SetStateSize(sizeof(ArenaDistinctState));
+}
+
+void ArenaDistinctInit(AggregateFunction::InitInput &input) {
+	auto states = input.GetStates();
+	for (idx_t i = 0; i < input.GetStateCount(); i++) {
+		new (states[i]) ArenaDistinctState {nullptr};
+	}
+}
+
+void ArenaDistinctUpdate(AggregateFunction::UpdateInput &input) {
+	const auto view = input.GetArg(0).GetView();
+	auto states = input.GetStates();
+	auto arena = input.GetArena();
+	for (idx_t i = 0; i < input.GetRowCount(); i++) {
+		if (!view.IsValid(i)) {
+			continue;
+		}
+		auto &state = *static_cast<ArenaDistinctState *>(states[i]);
+		if (!state.values) {
+			state.values = NewArenaDistinctSet(arena);
+		}
+		state.values->emplace(view.Data<int64_t>()[view.SelAt(i)], true);
+	}
+}
+
+void ArenaDistinctCombine(AggregateFunction::CombineInput &input) {
+	auto sources = input.GetSources();
+	auto targets = input.GetTargets();
+	auto arena = input.GetArena();
+	const ArenaStlAllocator<std::pair<const int64_t, bool>> allocator(arena);
+	for (idx_t i = 0; i < input.GetStateCount(); i++) {
+		const auto &source = *static_cast<const ArenaDistinctState *>(sources[i]);
+		if (!source.values) {
+			continue;
+		}
+		auto &target = *static_cast<ArenaDistinctState *>(targets[i]);
+		if (!target.values) {
+			target.values = NewArenaDistinctSet(arena);
+		} else if (target.values->get_allocator() != allocator) {
+			// another thread may allocate from the arena the target was built in: move it to this one
+			auto memory = arena.AllocateAligned(sizeof(ArenaDistinctSet), alignof(ArenaDistinctSet));
+			target.values = new (memory) ArenaDistinctSet(*target.values, allocator);
+		}
+		target.values->insert(source.values->begin(), source.values->end());
+	}
+}
+
+void ArenaDistinctFinalize(AggregateFunction::FinalizeInput &input) {
+	auto states = input.GetStates();
+	auto *out = input.GetResult().GetDataMutable<int64_t>();
+	const auto offset = input.GetResultOffset();
+	for (idx_t i = 0; i < input.GetStateCount(); i++) {
+		const auto &state = *static_cast<const ArenaDistinctState *>(states[i]);
+		out[offset + i] = state.values ? static_cast<int64_t>(state.values->size()) : 0;
+	}
+}
+
+} // namespace
+
+TEST_CASE("Stable C++API: aggregate states keep a standard container in the state arena", "[cpp_api]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	auto &factory = conn.GetFactory();
+
+	auto function = AggregateFunction::Create(factory);
+	function.SetName("cpp_arena_distinct")
+	    .WithSignature([&](FunctionSignature &sig) {
+		    sig.AddParameter("x", factory.ParseType("BIGINT")).SetReturnType(factory.ParseType("BIGINT"));
+	    })
+	    .SetSizeCallback(ArenaDistinctSize)
+	    .SetInitCallback(ArenaDistinctInit)
+	    .SetUpdateCallback(ArenaDistinctUpdate)
+	    .SetCombineCallback(ArenaDistinctCombine)
+	    .SetFinalizeCallback(ArenaDistinctFinalize);
+	conn.Register(function);
+
+	conn.Execute("CREATE TABLE nums AS SELECT r, r % 1000 AS g, (r * 7919) % 5003 AS x FROM range(200000) t(r)")
+	    .Drain();
+	// Ungrouped, grouped (combined across threads), grouping sets and window frames, against count(DISTINCT).
+	REQUIRE(CollectBigInts(conn.Execute("SELECT (cpp_arena_distinct(x) = count(DISTINCT x))::BIGINT FROM nums")) ==
+	        std::vector<int64_t> {1});
+	REQUIRE(CollectBigInts(conn.Execute("SELECT count(*) FROM (SELECT g, cpp_arena_distinct(x) AS a, "
+	                                    "count(DISTINCT x) AS m FROM nums GROUP BY GROUPING SETS ((g), (g % 7), ())) "
+	                                    "WHERE a <> m")) == std::vector<int64_t> {0});
+	REQUIRE(CollectBigInts(
+	            conn.Execute("SELECT count(*) FROM (SELECT cpp_arena_distinct(x) OVER w AS a, "
+	                         "count(DISTINCT x) OVER w AS m FROM nums WINDOW w AS (PARTITION BY g ORDER BY r "
+	                         "ROWS BETWEEN 3 PRECEDING AND 2 FOLLOWING)) WHERE a <> m")) == std::vector<int64_t> {0});
+
+	auto arena_check = [](Arena &arena) {
+		auto *aligned = arena.AllocateAligned(3, 64);
+		REQUIRE(reinterpret_cast<uintptr_t>(aligned) % 64 == 0);
+		REQUIRE_THROWS_WITH(arena.AllocateAligned(8, 3), Catch::Contains("power of two"));
+	};
+	std::vector<LogicalType> types;
+	types.push_back(factory.ParseType("VARCHAR"));
+	DataChunk chunk(factory, types);
+	auto vec = chunk.GetVector(0);
+	auto heap = vec.GetHeap();
+	arena_check(heap);
+}

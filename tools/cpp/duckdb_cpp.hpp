@@ -41,6 +41,7 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <new>
 
 // Arrow C Data and C Stream Interface structs. Forward declared only: the definitions come from `duckdb_v2.h` or from
 // the consumer's own Arrow headers, under the standard ARROW_C_DATA_INTERFACE and ARROW_C_STREAM_INTERFACE guards.
@@ -2799,10 +2800,15 @@ struct NamedParam {
 // heap directly when the bytes and their placement are decided separately, e.g. to write one copy of a value that
 // several rows point at.
 
+template <class T>
+class ArenaStlAllocator;
+
 /// A borrowed handle to an arena: a vector's string heap, valid until that vector is destroyed or reshaped, e.g. by a
 /// `Flatten`, or the arena owning the memory of aggregate states, see `AggregateFunction::UpdateInput::GetArena`.
 class Arena final : public detail::Handle<Arena> {
 	friend detail::HandleFactory;
+	template <class T>
+	friend class ArenaStlAllocator;
 
 public:
 	Arena(Arena &&) noexcept = default;
@@ -2849,11 +2855,72 @@ public:
 		return blob_t(reinterpret_cast<char *>(bytes), size);
 	}
 
+	/// Reserves uninitialized bytes aligned to `alignment`, to construct an object in the arena.
+	/// @param byte_len How many bytes to reserve.
+	/// @param alignment A power of two the address is a multiple of.
+	/// @return The reserved memory, valid as long as the arena is.
+	auto AllocateAligned(idx_t byte_len, idx_t alignment) -> void * {
+		return AllocateAligned(impl, byte_len, alignment);
+	}
+
 private:
 	explicit Arena(void *impl);
 
+	/// @internal The arena handle, which identifies the arena.
+	auto Impl() const -> void * {
+		return impl;
+	}
+
+	/// @internal `AllocateAligned` on the arena `impl`.
+	static auto AllocateAligned(void *impl, idx_t byte_len, idx_t alignment) -> void *;
+
 	/// @internal Throws when a value exceeds the maximum byte string length.
 	[[noreturn]] static void ThrowStringTooLong(idx_t size);
+};
+
+/// A standard allocator over an `Arena`, to keep standard containers, e.g. a `std::unordered_map`, in aggregate states
+/// that need no destroy callback: the memory is freed with the arena, deallocation does nothing, and destructors are
+/// not run. Allocators compare equal when they allocate from the same arena, so a state can tell whether its
+/// container lives in the arena of the current call, e.g. to copy it there before a combine adds to it. Not
+/// thread-safe, as the arena is not. Unstable API.
+template <class T>
+class ArenaStlAllocator {
+public:
+	using value_type = T;
+	using propagate_on_container_copy_assignment = std::true_type;
+	using propagate_on_container_move_assignment = std::true_type;
+	using propagate_on_container_swap = std::true_type;
+	using is_always_equal = std::false_type;
+
+	explicit ArenaStlAllocator(const Arena &arena) noexcept : impl(arena.Impl()) {
+	}
+	template <class U>
+	ArenaStlAllocator(const ArenaStlAllocator<U> &other) noexcept : impl(other.impl) { // NOLINT: allocator rebind
+	}
+
+	auto allocate(std::size_t count) -> T * {
+		if (count > (std::numeric_limits<std::size_t>::max)() / sizeof(T)) {
+			throw std::bad_array_new_length();
+		}
+		return static_cast<T *>(Arena::AllocateAligned(impl, count * sizeof(T), alignof(T)));
+	}
+	void deallocate(T *, std::size_t) noexcept {
+	}
+
+	template <class U>
+	auto operator==(const ArenaStlAllocator<U> &other) const noexcept -> bool {
+		return impl == other.impl;
+	}
+	template <class U>
+	auto operator!=(const ArenaStlAllocator<U> &other) const noexcept -> bool {
+		return impl != other.impl;
+	}
+
+private:
+	template <class U>
+	friend class ArenaStlAllocator;
+
+	void *impl;
 };
 
 //----------------------------------------------------------------------------------------------------------------------
