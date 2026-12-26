@@ -6546,7 +6546,12 @@ DUCKDB_V2_ERROR duckdb_v2_vcatalog_view_create_get_column_name(duckdb_v2_vcatalo
 	DUCKDB_CHECK_ARG(name_length);
 	return WithErrorHandler(err, [&]() {
 		auto &request = *Convert(info);
-		SetStringOut(name, name_length, request.names[request.BoundColumn(index)].GetIdentifierName());
+		auto column = request.BoundColumn(index);
+		// the bound names are those of the query, the aliases of the view replace them
+		auto &column_name = column < request.aliases.size() && !request.aliases[column].empty()
+		                        ? request.aliases[column]
+		                        : request.names[column];
+		SetStringOut(name, name_length, column_name.GetIdentifierName());
 	});
 }
 
