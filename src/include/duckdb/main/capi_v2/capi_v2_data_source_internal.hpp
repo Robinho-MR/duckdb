@@ -127,6 +127,12 @@ inline auto Convert(CV2TableFilterPushdownInfo *info) -> duckdb_v2_table_functio
 	return reinterpret_cast<duckdb_v2_table_function_filter_pushdown_info_handle>(info);
 }
 
+//! The first index of the virtual columns a table of a vcatalog declares, past those of TABLE_VIRTUAL_COLUMN. The
+//! engine identifies them by the same index.
+static constexpr column_t CV2_VCATALOG_VIRTUAL_COLUMN_START = UINT64_C(9223372041149743104);
+//! How many virtual columns a table of a vcatalog can declare
+static constexpr column_t CV2_VCATALOG_VIRTUAL_COLUMN_COUNT = UINT64_C(4294967296);
+
 //! The index the function sees for a column of the scan. A virtual column of a function wrapped in a multi-file
 //! function has an index of its own past the declared columns, and the wrapper tells which virtual column that is.
 auto CV2ScanColumnIndex(column_t column, optional_ptr<const unordered_map<column_t, column_t>> virtual_columns)
