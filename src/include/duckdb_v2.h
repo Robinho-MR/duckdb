@@ -21277,19 +21277,27 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_log_type_set_level(duckdb_v2_log_type_han
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 /*!
- * Makes the entries of the log type structured: each entry is the text of a value of `type`, e.g. of a `STRUCT` written
- * as `{'field': value, ...}`, and `duckdb_logs_parsed('<name>')` casts the entries to `type` and returns one column per
- * field.
+ * Makes the entries of the log type structured, with the fields of a STRUCT type.
  *
- * The type must be a nested type, such as a `STRUCT`. An entry that does not cast to the type fails the
- * `duckdb_logs_parsed` query that reads it, not the call that logged it. The type is copied. Calling this again
- * replaces the previous type. Without a message type, entries are plain text.
+ * A message written under a structured log type is the text of a value of `type`, as `duckdb_v2_value_to_string()`
+ * renders a STRUCT value, e.g. `{'catalog': lake, 'query': SELECT 1, 'elapsed_ms': 3}`. The logging functions write it
+ * as it is given. `duckdb_logs_parsed('<name>')` casts it to `type` and returns its fields as columns, and
+ * `duckdb_log_types()` reports the log type as structured. A message that does not cast to `type` fails the
+ * `duckdb_logs_parsed` query that reads it, not the call that logged it.
+ *
+ * `type` must be a STRUCT type and is copied. Other nested types are refused: `duckdb_logs_parsed` unnests the parsed
+ * message, which turns the fields of a STRUCT into columns, but a LIST or an ARRAY into one row per element, and a MAP
+ * or a UNION fails to bind.
+ *
+ * The type applies when the log type is registered: a log type that is already registered keeps the type it was
+ * registered with, and calling this afterwards is not an error. Calling this again replaces the previous type. Without
+ * a call, the entries are plain text.
  *
  * history:
- * - unstable: v2.0.0
+ * - unstable: v2.1.0
  *
  * @param log_type The log type to set the message type of.
- * @param type The type of the entries. Borrowed and copied.
+ * @param type The STRUCT type of the entries. Borrowed for the call only.
  * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
  * `duckdb_v2_error_info_destroy()`.
  * @return DUCKDB_V2_ERROR
