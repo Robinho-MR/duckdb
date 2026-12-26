@@ -117,3 +117,40 @@ TEST_CASE("Stable C++API: log sink errors", "[cpp_api]") {
 		REQUIRE_THROWS_MATCHES(db.Register(sink), Exception, HasErrorCode(DUCKDB_V2_ERROR_INPUT_INVALID));
 	}
 }
+
+namespace {
+
+void QueryIdBind(ScalarFunction::BindInput &input) {
+	auto query_id = input.GetContext().GetQueryId();
+	if (!query_id) {
+		throw InvalidInputException("no query id");
+	}
+	input.GetContext().Log(LogLevel::LOG_INFO, "query " + std::to_string(*query_id));
+}
+
+void QueryIdExec(ScalarFunction::ExecInput &input) {
+	auto result = input.GetResult();
+	auto *out = result.GetDataMutable<int32_t>();
+	for (idx_t i = 0; i < input.GetRowCount(); i++) {
+		out[i] = 1;
+	}
+}
+
+} // namespace
+
+TEST_CASE("Stable C++API: a context reports the id of its query as its log entries carry it", "[cpp_api]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	auto integer = conn.GetFactory().ParseType("INTEGER");
+	auto function = ScalarFunction::Create(conn.GetFactory());
+	function.SetName("cpp_query_id").SetBindCallback(QueryIdBind).SetExecCallback(QueryIdExec);
+	function.GetSignature().SetReturnType(integer);
+	conn.Register(function);
+
+	conn.Execute("CALL enable_logging()").Drain();
+	conn.Execute("SELECT cpp_query_id()").Drain();
+	auto result = conn.Execute("SELECT count(*) FROM duckdb_logs WHERE message = 'query ' || query_id::VARCHAR");
+	auto chunk = result.FetchChunk();
+	auto view = chunk.GetVector(0).GetView();
+	REQUIRE(view.Data<int64_t>()[view.SelAt(0)] >= 1);
+}

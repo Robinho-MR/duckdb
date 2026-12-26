@@ -77,6 +77,37 @@ functions:
         description: Optional. On failure, receives an opaque info handle the caller must destroy via
           error_info_destroy.
     return_type: ERROR
+  context_get_query_id:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-26"]
+    description: |
+      Retrieves the id of the query the context runs: the `query_id` its log entries carry in `duckdb_logs`, e.g. to tag
+      a request sent elsewhere so that log entries written there can be matched with this query's.
+
+      A context that runs no query has none: `present` then receives false and `query_id` receives 0.
+    role: getter
+    belongs_to: context
+    parameters:
+      ctx:
+        type: context
+        description: The context.
+      query_id:
+        type: idx
+        indirection: 1
+        kind: OUT
+        description: Receives the id of the query, or 0 when there is none.
+      present:
+        type: bool
+        indirection: 1
+        kind: OUT
+        description: Receives whether the context runs a query.
+      err:
+        type: error_info
+        indirection: 1
+        kind: OUT
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
   instance_log:
     lifecycle:
       - ["unstable", "v2.0.0", "2026-10-08"]

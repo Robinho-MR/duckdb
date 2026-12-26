@@ -758,6 +758,9 @@ public:
 	/// @param message The message body.
 	/// @param log_type The log type to record under, matched case-sensitively. Empty selects the default type.
 	auto Log(LogLevel level, std::string_view message, std::string_view log_type = {}) const -> void;
+	/// The id of the query this context runs, as the `query_id` of its entries in `duckdb_logs`; nothing when it runs
+	/// none.
+	auto GetQueryId() const -> std::optional<idx_t>;
 
 	/// Looks up the secret of a type that applies best to a path, the way DuckDB resolves the credentials of a file it
 	/// opens: of the secrets of the type visible to this context's transaction, the one whose scope is the longest
