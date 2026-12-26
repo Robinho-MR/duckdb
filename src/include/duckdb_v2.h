@@ -5367,10 +5367,10 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_grammar_extension_add_rule(duckdb_v2_gram
  * Adds a statement rule to the grammar extension.
  *
  * The definition follows the rules of `duckdb_v2_grammar_extension_add_rule()`. The rule becomes an alternative of
- * `Statement`, tried before DuckDB's own statements and before the statement rules of the extension added earlier. When
- * a statement matches it, the callback is invoked with the match and sets the SQL text the statement stands for via
- * `duckdb_v2_grammar_statement_set_sql()`. The callback runs during parsing: it must not run queries, and it may run
- * several times for one statement, e.g. when a prepared statement is parsed again.
+ * `Statement`, tried before DuckDB's own statements and before the statement rules of the extension added earlier, and
+ * it parses after `EXPLAIN` as well. When a statement matches it, the callback is invoked with the match and sets the
+ * SQL text the statement stands for via `duckdb_v2_grammar_statement_set_sql()`. The callback runs during parsing: it
+ * must not run queries, and it may run several times for one statement, e.g. when a prepared statement is parsed again.
  *
  * history:
  * - unstable: v2.1.0

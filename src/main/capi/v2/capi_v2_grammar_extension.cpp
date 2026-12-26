@@ -143,6 +143,8 @@ public:
 			};
 			changes.push_back(GrammarChange::AddRule(statement->definition, std::move(transform)));
 			changes.push_back(GrammarChange::PrependChoice("Statement", statement->rule_name));
+			// EXPLAIN takes the statements it explains from a rule of its own
+			changes.push_back(GrammarChange::PrependChoice("ExplainableStatements", statement->rule_name));
 		}
 		return changes;
 	}
