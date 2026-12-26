@@ -517,6 +517,53 @@ TEST_CASE("Stable C++API: aggregate function properties", "[cpp_api]") {
 	        std::vector<int64_t> {1000LL * 999 / 2});
 }
 
+namespace {
+
+// The number of type parameters of the argument vector the update callback saw last
+std::atomic<int> geom_update_params {-1};
+
+void GeomParamsUpdate(AggregateFunction::UpdateInput &input) {
+	geom_update_params = static_cast<int>(input.GetArg(0).GetLogicalType().GetParamCount());
+}
+
+void GeomParamsFinalize(AggregateFunction::FinalizeInput &input) {
+	auto result = input.GetResult();
+	auto *out = result.GetDataMutable<int32_t>();
+	const auto offset = input.GetResultOffset();
+	for (idx_t i = 0; i < input.GetStateCount(); i++) {
+		out[offset + i] = geom_update_params;
+	}
+}
+
+} // namespace
+
+TEST_CASE("Stable C++API: aggregate function keeps the type parameters of its arguments", "[cpp_api]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	auto &factory = conn.GetFactory();
+
+	for (const bool keep : {true, false}) {
+		auto function = AggregateFunction::Create(conn.GetFactory());
+		function.SetName(keep ? "cpp_geom_agg_keep" : "cpp_geom_agg_cast")
+		    .WithSignature([&](FunctionSignature &sig) {
+			    sig.AddParameter("g", factory.ParseType("GEOMETRY")).SetReturnType(factory.ParseType("INTEGER"));
+		    })
+		    .SetSizeCallback(LastSize)
+		    .SetInitCallback(LastInit)
+		    .SetUpdateCallback(GeomParamsUpdate)
+		    .SetCombineCallback(LastCombine)
+		    .SetFinalizeCallback(GeomParamsFinalize)
+		    .SetKeepArgumentTypeParameters(keep);
+		conn.Register(function);
+	}
+
+	conn.Execute("CREATE TABLE cpp_agg_geoms AS SELECT 'POINT(1 2)'::GEOMETRY('OGC:CRS84') AS g").Drain();
+	geom_update_params = -1;
+	REQUIRE(CollectInts(conn.Execute("SELECT cpp_geom_agg_keep(g) FROM cpp_agg_geoms")) == std::vector<int32_t> {1});
+	geom_update_params = -1;
+	REQUIRE(CollectInts(conn.Execute("SELECT cpp_geom_agg_cast(g) FROM cpp_agg_geoms")) == std::vector<int32_t> {0});
+}
+
 TEST_CASE("Stable C++API: aggregate function description and examples", "[cpp_api]") {
 	auto db = Instance(":memory:");
 	auto conn = db.Connect();

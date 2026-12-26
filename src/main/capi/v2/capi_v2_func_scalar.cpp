@@ -207,6 +207,8 @@ public:
 	duckdb_v2_scalar_function_exec_callback_fn exec_cb = nullptr;
 	duckdb_v2_scalar_function_stats_callback_fn stats_cb = nullptr;
 	shared_ptr<CV2UserData> user_data = nullptr;
+	//! Whether GEOMETRY / GEOGRAPHY parameters bind as the type of their argument
+	bool keep_argument_type_parameters = false;
 	//! The schema the function is registered in, where a replacement call is looked up
 	Identifier schema = Identifier::DefaultSchema();
 };
@@ -214,6 +216,12 @@ public:
 static auto CV2ScalarResolveTypes(ResolveScalarFunctionTypesInput &input) -> void {
 	auto &bound_function = input.GetBoundFunction();
 	const auto &info = bound_function.GetExtraFunctionInfo().Cast<CV2ScalarFunctionInfo>();
+	if (info.keep_argument_type_parameters) {
+		KeepArgumentTypeParameters(bound_function.GetArguments(), input.GetArguments());
+	}
+	if (!info.resolve_types_cb) {
+		return;
+	}
 
 	CV2ResolveTypesBindInfo bind_info(bound_function, info.user_data ? info.user_data->GetData() : nullptr, input);
 	CV2ResolveTypesInfo result_info(bound_function);
@@ -551,7 +559,7 @@ private:
 			function.SetArgProperties(arg_properties);
 		}
 
-		if (function_info.resolve_types_cb) {
+		if (function_info.resolve_types_cb || function_info.keep_argument_type_parameters) {
 			function.SetResolveTypesCallback(CV2ScalarResolveTypes);
 		}
 		if (function_info.bind_cb) {
@@ -684,7 +692,13 @@ DUCKDB_V2_ERROR duckdb_v2_scalar_function_set_property(duckdb_v2_scalar_function
                                                        DUCKDB_V2_FUNCTION_PROPERTY_VALUE value,
                                                        duckdb_v2_error_info_handle *err) {
 	DUCKDB_CHECK_ARG(function);
-	return WithErrorHandler(err, [&]() { SetScalarFunctionProperty(Convert(function)->properties, key, value); });
+	return WithErrorHandler(err, [&]() {
+		if (key == DUCKDB_V2_FUNCTION_PROPERTY_KEEP_ARGUMENT_TYPE_PARAMETERS) {
+			Convert(function)->info.keep_argument_type_parameters = ConvertKeepArgumentTypeParameters(key, value);
+			return;
+		}
+		SetScalarFunctionProperty(Convert(function)->properties, key, value);
+	});
 }
 
 DUCKDB_V2_ERROR duckdb_v2_scalar_function_set_generic_property(duckdb_v2_scalar_function_handle function,
