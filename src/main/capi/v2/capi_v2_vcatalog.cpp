@@ -1351,12 +1351,14 @@ void CV2VCatalogSchema::Scan(ClientContext &context, CatalogType type,
 //! common.
 class CV2VCatalogEntryCreateInfo {
 public:
-	CV2VCatalogEntryCreateInfo(CV2VCatalogTransaction &transaction, const Identifier &name)
-	    : transaction(transaction), name(name) {
+	CV2VCatalogEntryCreateInfo(CV2VCatalogTransaction &transaction, const Identifier &name,
+	                           OnCreateConflict on_conflict)
+	    : transaction(transaction), name(name), on_conflict(on_conflict) {
 	}
 
 	CV2VCatalogTransaction &transaction;
 	const Identifier &name;
+	OnCreateConflict on_conflict;
 };
 
 static auto Convert(duckdb_v2_vcatalog_entry_create_info_handle info) -> CV2VCatalogEntryCreateInfo * {
@@ -1593,7 +1595,7 @@ optional_ptr<CatalogEntry> CV2VirtualCatalog::CreateSchema(CatalogTransaction tr
 	if (existing && !ReplaceExisting(transaction, *existing, CatalogType::SCHEMA_ENTRY, info.on_conflict)) {
 		return nullptr;
 	}
-	CV2VCatalogEntryCreateInfo create_info(GetTransaction(transaction), name);
+	CV2VCatalogEntryCreateInfo create_info(GetTransaction(transaction), name, info.on_conflict);
 	CV2VCatalogSchemaCreateInfo schema_info(*this);
 	InvokeCatalogCallback(transaction.GetContext(),
 	                      [&](duckdb_v2_context_handle context, duckdb_v2_error_info_handle *err) {
@@ -1631,7 +1633,7 @@ optional_ptr<CatalogEntry> CV2VirtualCatalog::CreateTable(CatalogTransaction tra
 	if (clause_error.HasError()) {
 		clause_error.Throw();
 	}
-	CV2VCatalogEntryCreateInfo create_info(GetTransaction(transaction), name);
+	CV2VCatalogEntryCreateInfo create_info(GetTransaction(transaction), name, info.on_conflict);
 	CV2VCatalogTableCreateInfo table_info(transaction.GetContext(), schema, info);
 	InvokeCatalogCallback(transaction.GetContext(),
 	                      [&](duckdb_v2_context_handle context, duckdb_v2_error_info_handle *err) {
@@ -1658,7 +1660,7 @@ optional_ptr<CatalogEntry> CV2VirtualCatalog::CreateView(CatalogTransaction tran
 	if (existing && !ReplaceExisting(transaction, *existing, CatalogType::VIEW_ENTRY, info.on_conflict)) {
 		return nullptr;
 	}
-	CV2VCatalogEntryCreateInfo create_info(GetTransaction(transaction), name);
+	CV2VCatalogEntryCreateInfo create_info(GetTransaction(transaction), name, info.on_conflict);
 	CV2VCatalogViewCreateInfo view_info(schema, info);
 	InvokeCatalogCallback(transaction.GetContext(),
 	                      [&](duckdb_v2_context_handle context, duckdb_v2_error_info_handle *err) {
@@ -4658,7 +4660,7 @@ DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_alter_get_option(duckdb_v2_vcatalog_tab
 	return WithErrorHandler(err, [&]() {
 		auto &options = Convert(info)->GetOptions();
 		if (index >= options.size()) {
-			throw InvalidInputException("Option index out of bounds.");
+			throw duckdb::InvalidInputException("Option index out of bounds.");
 		}
 		SetStringOut(name, name_length, options[index].first);
 		if (options[index].second) {
@@ -4688,6 +4690,14 @@ DUCKDB_V2_ERROR duckdb_v2_vcatalog_entry_create_get_name(duckdb_v2_vcatalog_entr
 	DUCKDB_CHECK_ARG(name);
 	DUCKDB_CHECK_ARG(name_length);
 	return WithErrorHandler(err, [&]() { SetStringOut(name, name_length, Convert(info)->name); });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_vcatalog_entry_create_is_replace(duckdb_v2_vcatalog_entry_create_info_handle info,
+                                                           bool *replace, duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(replace);
+	return WithErrorHandler(
+	    err, [&]() { *replace = Convert(info)->on_conflict == duckdb::OnCreateConflict::REPLACE_ON_CONFLICT; });
 }
 
 DUCKDB_V2_ERROR duckdb_v2_vcatalog_schema_create_set_schema(duckdb_v2_vcatalog_schema_create_info_handle info,
