@@ -39,6 +39,7 @@ struct MemStore {
 	int closes = 0;
 	int open_had_context = 0;
 	int reads_had_context = 0;
+	int writes_had_context = 0;
 	std::string last_open_value;
 };
 
@@ -159,9 +160,12 @@ auto MemReadAt(Info &info, VirtualFile &file, void *buffer, idx_t size, idx_t lo
 	return count;
 }
 
-auto MemWriteAt(Info &, VirtualFile &file, const void *buffer, idx_t size, idx_t location) -> idx_t {
+auto MemWriteAt(Info &info, VirtualFile &file, const void *buffer, idx_t size, idx_t location) -> idx_t {
 	auto &mem = FileOf(file);
 	std::lock_guard<std::mutex> guard(mem.store.lock);
+	if (info.TryGetContext()) {
+		mem.store.writes_had_context++;
+	}
 	auto &data = mem.store.files[mem.path];
 	if (data.size() < location + size) {
 		data.resize(location + size);
@@ -349,10 +353,10 @@ TEST_CASE("Stable C++ API: a virtual file system serves read_csv and glob", "[cp
 	auto rows = CollectBigints(conn.Execute("SELECT i FROM read_csv('mem://data/*.csv') ORDER BY i"));
 	REQUIRE(rows == std::vector<int64_t> {1, 2, 3});
 
-	// Opens from a query carry its context; file operations get none; every open closed its file.
+	// Opens from a query carry its context; the reads of a query carry it too; every open closed its file.
 	REQUIRE(store.opens > 0);
 	REQUIRE(store.open_had_context == store.opens);
-	REQUIRE(store.reads_had_context == 0);
+	REQUIRE(store.reads_had_context > 0);
 	REQUIRE(store.closes == store.opens);
 }
 
@@ -364,6 +368,8 @@ TEST_CASE("Stable C++ API: a virtual file system takes COPY TO and the consumer 
 
 	conn.Execute("COPY (SELECT range AS i FROM range(5)) TO 'mem://out/x.csv' (HEADER)").Drain();
 	REQUIRE(store.files.count("mem://out/x.csv") == 1);
+	// The writes of a query carry its context
+	REQUIRE(store.writes_had_context > 0);
 	auto rows = CollectBigints(conn.Execute("SELECT i FROM read_csv('mem://out/x.csv') ORDER BY i"));
 	REQUIRE(rows == std::vector<int64_t> {0, 1, 2, 3, 4});
 
