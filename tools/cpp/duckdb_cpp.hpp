@@ -131,6 +131,7 @@ class VirtualFile;
 class VirtualFileSystem;
 class Secret;
 class SecretFunction;
+class ExternalResourceType;
 class ContextState;
 class Context;
 class MultiFileFunction;
@@ -1766,6 +1767,11 @@ public:
 	/// @throws InvalidInputException When the name is missing.
 	/// @throws Exception When the name is taken, by an index type DuckDB provides itself or by one registered before.
 	auto Register(IndexType &index_type) -> void;
+	/// Registers the external resource type, attributed to the extension (its origin reads `extension`). Not
+	/// transactional; the type lives as long as the database. The type object remains valid. Unstable API.
+	/// @throws InvalidInputException When the name, kind or create function is missing, a function name is malformed,
+	/// or a type of the same name is registered already.
+	auto Register(ExternalResourceType &external_resource_type) -> void;
 
 private:
 	explicit Extension(void *impl);
@@ -8301,6 +8307,45 @@ public:
 
 		void *GetUserDataInternal() const;
 	};
+};
+
+//----------------------------------------------------------------------------------------------------------------------
+// External Resource Type
+//----------------------------------------------------------------------------------------------------------------------
+
+/// A named kind of resource outside DuckDB (a bucket, a cluster, a stack) that `CREATE EXTERNAL RESOURCE` provisions
+/// and `DROP EXTERNAL RESOURCE` reaps, described by the names of the table functions implementing its lifecycle. The
+/// functions are resolved by name when the type is used. Create one through a `Factory`, set its properties, then
+/// register it with `Extension::Register`. Unstable API.
+class ExternalResourceType final : public detail::Handle<ExternalResourceType> {
+	friend detail::HandleFactory;
+
+public:
+	ExternalResourceType(ExternalResourceType &&) noexcept = default;
+	ExternalResourceType &operator=(ExternalResourceType &&) noexcept = default;
+
+	~ExternalResourceType() override;
+
+	/// Creates an empty external resource type through `factory`.
+	static auto Create(Factory &factory) -> ExternalResourceType;
+
+	/// Sets the name of the type, e.g. `aws.s3.bucket`. Required.
+	auto SetName(std::string_view name) -> ExternalResourceType &;
+	/// Sets what kind of resource the type is, e.g. `catalog` (attachable) or `storage`. Required.
+	auto SetKind(std::string_view kind) -> ExternalResourceType &;
+	/// Sets the table function that provisions a resource and returns its handle. Required.
+	auto SetCreateFunction(std::string_view function) -> ExternalResourceType &;
+	/// Sets the table function that reports whether a resource is ready.
+	auto SetStatusFunction(std::string_view function) -> ExternalResourceType &;
+	/// Sets the table function that tears a resource down.
+	auto SetDestroyFunction(std::string_view function) -> ExternalResourceType &;
+	/// Sets the table function that reconnects to an existing resource by its name.
+	auto SetResolveFunction(std::string_view function) -> ExternalResourceType &;
+	/// Sets the table function that lists the resources of the type that exist externally.
+	auto SetListFunction(std::string_view function) -> ExternalResourceType &;
+
+private:
+	explicit ExternalResourceType(void *impl);
 };
 
 //----------------------------------------------------------------------------------------------------------------------
