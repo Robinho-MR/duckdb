@@ -110,31 +110,36 @@ SELECT list_aggregate([s], 'mode').d::VARCHAR FROM siblings WHERE id = 1
 ----
 -0.0
 
-# a UNION next to a VARIANT, whose member types are distinct
+# a UNION next to a VARIANT, whose member types are distinct and not VARIANT
 query I
-SELECT count(*) FROM (SELECT u, list_aggregate([u, u], 'mode') AS m FROM (VALUES
-	(union_value(i := 1)::UNION(i INTEGER, s VARCHAR, v VARIANT)),
-	(union_value(s := 'x')::UNION(i INTEGER, s VARCHAR, v VARIANT)),
-	(union_value(v := ('-0.0'::DOUBLE)::VARIANT)::UNION(i INTEGER, s VARCHAR, v VARIANT))) t(u))
-WHERE m::VARCHAR IS DISTINCT FROM u::VARCHAR OR union_tag(m) IS DISTINCT FROM union_tag(u)
+SELECT count(*) FROM (SELECT s, list_aggregate([s, s], 'mode') AS m FROM (VALUES
+	({'u': union_value(i := 1)::UNION(i INTEGER, s VARCHAR), 'v': ('-0.0'::DOUBLE)::VARIANT}),
+	({'u': union_value(s := 'x')::UNION(i INTEGER, s VARCHAR), 'v': 'x'::VARIANT})) t(s))
+WHERE m::VARCHAR IS DISTINCT FROM s::VARCHAR OR union_tag(m.u) IS DISTINCT FROM union_tag(s.u)
 ----
 0
+
+# a UNION with a VARIANT member cannot be built back exactly
+statement error
+SELECT mode(u) FROM (SELECT union_value(i := 1)::UNION(i INTEGER, s VARCHAR, v VARIANT) AS u)
+----
+mode does not support a UNION with repeated or VARIANT member types
 
 # a UNION with repeated member types next to a VARIANT cannot be built back exactly
 statement error
 SELECT mode(u) FROM (SELECT union_value(a := 1)::UNION(a INTEGER, b INTEGER, v VARIANT) AS u)
 ----
-mode does not support a UNION with repeated member types
+mode does not support a UNION with repeated or VARIANT member types
 
 statement error
 SELECT histogram(u) FROM (SELECT union_value(a := 1)::UNION(a INTEGER, b INTEGER, v VARIANT) AS u)
 ----
-histogram does not support a UNION with repeated member types
+histogram does not support a UNION with repeated or VARIANT member types
 
 statement error
 SELECT histogram_exact(u, [u]) FROM (SELECT union_value(a := 1)::UNION(a INTEGER, b INTEGER, v VARIANT) AS u)
 ----
-histogram_exact does not support a UNION with repeated member types
+histogram_exact does not support a UNION with repeated or VARIANT member types
 
 # entropy keeps no values, so it supports them
 query I

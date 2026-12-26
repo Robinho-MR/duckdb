@@ -524,12 +524,17 @@ void CheckExactValueType(const LogicalType &type, const char *function) {
 	case LogicalTypeId::UNION:
 		for (idx_t i = 0; i < type.GetUnionMemberCount(); i++) {
 			const auto member = type.GetUnionMemberType(i);
-			for (idx_t j = 0; j < i; j++) {
-				if (type.GetUnionMemberType(j) == member) {
-					throw cxx::NotImplementedException(
-					    std::string(function) + " does not support a UNION with repeated member types, such as " +
-					    type.ToText() + ", together with a VARIANT yet");
-				}
+			bool repeated = member.GetTypeId() == LogicalTypeId::VARIANT;
+			for (idx_t j = 0; j < i && !repeated; j++) {
+				repeated = type.GetUnionMemberType(j) == member;
+			}
+			if (repeated) {
+				// a member is built by a cast to the UNION, which cannot pick one of repeated member types, and which
+				// reads a VARIANT as the value it holds
+				throw cxx::NotImplementedException(std::string(function) +
+				                                   " does not support a UNION with repeated or VARIANT member types, "
+				                                   "such as " +
+				                                   type.ToText() + ", together with a VARIANT yet");
 			}
 			CheckExactValueType(member, function);
 		}

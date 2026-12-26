@@ -74,7 +74,7 @@ void AppendExactValue(cxx::Factory &factory, const cxx::Value &value, std::strin
 cxx::Value ReadExactValue(cxx::Factory &factory, const cxx::LogicalType &type, std::string_view &bytes);
 
 //! Throws NotImplementedException naming `function` for the types `AppendExactValue` cannot keep exactly: a UNION
-//! with repeated member types, as no API builds a member of one of them
+//! with repeated or VARIANT member types, as no API builds a given member of a UNION
 void CheckExactValueType(const cxx::LogicalType &type, const char *function);
 
 //! list_transform, list_filter and list_reduce, with their aliases

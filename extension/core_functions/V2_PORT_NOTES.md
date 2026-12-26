@@ -123,11 +123,14 @@ Each row lists the blocker that is left; a function can have several.
   no call that binds a scalar comparison, and the value key orders by type text and value text. The only route left,
   `CreateAggregate("min")` run over two-row groups for every comparison (and every bin sort, per group), was not
   taken. Recorded in `test_binned_histogram.test` (3 statements) and `variant_cast_type_null.test` (1).
-- **Parity loss: mode, histogram and histogram_exact refuse a UNION with repeated member types next to a VARIANT**
-  (a not-implemented error naming the function), where core keeps the value. The first value is kept encoded, and the
-  C++ API has no call that builds a UNION value of a given member: a member converts by `Cast`, which cannot tell
-  repeated member types apart. A `Value::CreateUnion(factory, type, tag, member)` is a candidate C++ API follow-up.
-  entropy keeps no values and supports them. Recorded in `frequency_aggregates_variant_exact.test` (3 statements).
+- **Parity loss: mode, histogram and histogram_exact refuse a UNION with repeated or VARIANT member types in a type
+  holding a VARIANT** (a not-implemented error naming the function), where core keeps the value. The first value is
+  kept encoded, and V2 has no way to create a UNION value of a given member, neither a C function nor
+  `Value::CreateUnion`: a member converts by `Cast`, which cannot tell repeated member types apart and reads a VARIANT
+  as the value it holds. entropy keeps no values and supports them. Recorded in
+  `frequency_aggregates_variant_exact.test` (4 statements).
+  - Follow-up hook (generic, not this port): a C and C++ API call that creates a UNION value from a tag and a member,
+    e.g. `Value::CreateUnion(factory, type, tag, member)`; with it the refusal goes away.
 - **Engine helpers have to be duplicated** (as ICU did): Date/Timestamp/Interval arithmetic, StrfTime, Hugeint and
   Decimal casts, sort keys, string utilities, `VectorOperations::Hash`, the client's PCG generator (`random()` seeds
   its own generator from `Context::NextRandomSeed`, so the values after `setseed()` only match core's if the
