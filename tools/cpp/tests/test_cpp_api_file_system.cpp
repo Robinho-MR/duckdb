@@ -312,6 +312,20 @@ TEST_CASE("Stable C++API: file system path queries", "[cpp_api]") {
 
 	conn.Execute("SET home_directory = '/cpp_home'").Drain();
 	REQUIRE(fs.Expand("~/book.xlsx") == "/cpp_home/book.xlsx");
+
+	// Canonical paths are absolute, with `~` expanded
+	REQUIRE(fs.Canonicalize("~/book.xlsx") == "/cpp_home/book.xlsx");
+	REQUIRE(fs.Canonicalize("/abs/book.xlsx") == "/abs/book.xlsx");
+	auto relative = fs.Canonicalize("relative/book.xlsx");
+	REQUIRE(relative.front() == '/');
+	REQUIRE(duckdb::StringUtil::EndsWith(relative, "/relative/book.xlsx"));
+
+	// Access follows enable_external_access and the allowed directories
+	REQUIRE(fs.CanAccess("s3://bucket/key"));
+	conn.Execute("SET allowed_directories = ['s3://allowed/']").Drain();
+	conn.Execute("SET enable_external_access = false").Drain();
+	REQUIRE(fs.CanAccess("s3://allowed/key"));
+	REQUIRE_FALSE(fs.CanAccess("s3://other/key"));
 }
 
 TEST_CASE("Stable C++API: file system glob, move and remove", "[cpp_api]") {
