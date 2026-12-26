@@ -1,0 +1,499 @@
+module: grammar extension
+#
+# Statements of your own, added to DuckDB's SQL grammar. A grammar extension holds PEG rules, written in the notation of
+# DuckDB's own grammar files and free to refer to its rules (`Expression`, `ColumnName`, `StringLiteral`, ...), and
+# statement rules, which become alternatives of `Statement` that are tried before DuckDB's own statements.
+#
+# A statement is not transformed into DuckDB's syntax tree by the extension. Instead its callback reads the match of
+# its rule, a tree of `[[grammar_match]]` nodes that carry the rule names and the source text they matched, and
+# returns SQL text in DuckDB's dialect; DuckDB parses that text as the statement. So an extension only needs to rewrite
+# its syntax into SQL DuckDB already understands, usually a `CALL` of one of its own table functions.
+#
+# A registered grammar extension is inactive until it is named in the `active_grammar_extensions` setting, e.g.
+# `SET active_grammar_extensions = ['my_syntax']`. Registration is not transactional: a registered grammar extension
+# lives for as long as the instance does.
+
+#-----------------------------------------------------------------------------------------------------------------------
+# Handles
+#-----------------------------------------------------------------------------------------------------------------------
+handles:
+  grammar_extension:
+    description: |
+      An owned opaque handle to a grammar extension being built. Created with `[[grammar_extension_create]]`, configured
+      with the `grammar_extension_set_*` and `grammar_extension_add_*` functions, made available with
+      `[[instance_register_grammar_extension]]` or `[[extension_register_grammar_extension]]`, and destroyed with
+      `[[grammar_extension_destroy]]`.
+
+  grammar_statement_info:
+    description: |
+      A borrowed opaque handle to a statement being transformed, passed to the statement callback. Valid only for the
+      duration of the callback.
+
+  grammar_match:
+    description: |
+      A borrowed opaque handle to one node of the match of a statement rule: the match of a rule, of a sequence, of a
+      repetition, of an optional or a choice, or of a single token. Valid only for the duration of the statement
+      callback it was obtained in, as is everything it hands out.
+
+#-----------------------------------------------------------------------------------------------------------------------
+# Callbacks
+#-----------------------------------------------------------------------------------------------------------------------
+callbacks:
+  grammar_statement_callback:
+    parameters:
+      info:
+        type: grammar_statement_info
+        description: Borrowed handle to the statement being transformed.
+      err:
+        type: error_info
+        indirection: 1
+        description: Borrowed error info handle to use to report errors that occur during the callback. An error fails
+          the parse of the statement.
+    return_type: void
+
+#-----------------------------------------------------------------------------------------------------------------------
+# Functions
+#-----------------------------------------------------------------------------------------------------------------------
+functions:
+  #---------------------------------------------------------------------------------------------------------------------
+  # Constructors
+  #---------------------------------------------------------------------------------------------------------------------
+  grammar_extension_create:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-18"]
+    description: |
+      Creates a new grammar extension through a factory.
+
+      The grammar extension starts out with no name, no description and no rules: configure it, then make it available
+      with `[[instance_register_grammar_extension]]` or `[[extension_register_grammar_extension]]`. The caller owns the
+      returned handle and must destroy it with `[[grammar_extension_destroy]]`, also after registration.
+
+      The grammar extension can only be registered on the instance the factory belongs to.
+    role: constructor
+    belongs_to: grammar_extension
+    parameters:
+      factory:
+        type: factory
+        description: The factory to create the grammar extension through.
+      grammar_extension:
+        type: grammar_extension
+        indirection: 1
+        kind: OUT
+        description: On success, receives the newly created grammar extension. Owned by the caller.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  #---------------------------------------------------------------------------------------------------------------------
+  # Properties
+  #---------------------------------------------------------------------------------------------------------------------
+  grammar_extension_set_name:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-18"]
+    description: |
+      Sets the name of the grammar extension, which the `active_grammar_extensions` setting refers to it by.
+
+      Names are matched case-insensitively. The name is borrowed and copied. Calling this again replaces the previous
+      name. A name must be set before registration.
+    parameters:
+      grammar_extension:
+        type: grammar_extension
+        description: The grammar extension to set the name of.
+      name:
+        type: char
+        indirection: 1
+        const: true
+        kind: IN
+        description: The name to set. Borrowed and copied.
+      name_length:
+        type: idx
+        description: The length of `name` in bytes. `name` must be valid UTF-8, need not be null-terminated, and may be
+          NULL only when this is 0.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  grammar_extension_set_description:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-18"]
+    description: |
+      Sets the description of the grammar extension: what the syntax it adds does.
+
+      The description is borrowed and copied. Calling this again replaces the previous description. Optional.
+    parameters:
+      grammar_extension:
+        type: grammar_extension
+        description: The grammar extension to set the description of.
+      description:
+        type: char
+        indirection: 1
+        const: true
+        kind: IN
+        description: The description to set. Borrowed and copied.
+      description_length:
+        type: idx
+        description: The length of `description` in bytes. `description` must be valid UTF-8, need not be
+          null-terminated, and may be NULL only when this is 0.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  grammar_extension_set_user_data:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-18"]
+    description: |
+      Sets arbitrary user data on the grammar extension.
+
+      Associates an opaque pointer with the grammar extension, retrievable from its statement callbacks via
+      `[[grammar_statement_get_user_data]]`. The opaque handle bundles the pointer with an optional destructor, invoked
+      when the data is no longer needed, at the latest when the instance is destroyed. Statements can be parsed on
+      several connections at once, so the data must be safe to read concurrently.
+    parameters:
+      grammar_extension:
+        type: grammar_extension
+        description: The grammar extension to set the user data of.
+      data:
+        type: opaque
+        indirection: 1
+        description: Opaque handle bundling the user data pointer plus an optional destructor.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  #---------------------------------------------------------------------------------------------------------------------
+  # Rules
+  #---------------------------------------------------------------------------------------------------------------------
+  grammar_extension_add_rule:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-18"]
+    description: |
+      Adds a rule to the grammar extension.
+
+      The definition is a PEG rule in the notation of DuckDB's grammar files, `Name <- Expression`, e.g.
+      `MyLocation <- 'LOCATION' StringLiteral`. It may refer to the rules of DuckDB's grammar and to the other rules of
+      the extension. A rule added here only takes part in parsing when a statement rule refers to it, directly or
+      through other rules. The definition is borrowed and copied; it is checked when the grammar is built, at the first
+      parse with the extension active, and a malformed definition or one that clashes with an existing rule fails that
+      parse.
+    parameters:
+      grammar_extension:
+        type: grammar_extension
+        description: The grammar extension to add the rule to.
+      definition:
+        type: char
+        indirection: 1
+        const: true
+        kind: IN
+        description: The rule definition. Borrowed and copied.
+      definition_length:
+        type: idx
+        description: The length of `definition` in bytes. `definition` must be valid UTF-8, need not be null-terminated,
+          and may be NULL only when this is 0.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  grammar_extension_add_statement:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-18"]
+    description: |
+      Adds a statement rule to the grammar extension.
+
+      The definition follows the rules of `[[grammar_extension_add_rule]]`. The rule becomes an alternative of
+      `Statement`, tried before DuckDB's own statements and before the statement rules of the extension added earlier.
+      When a statement matches it, the callback is invoked with the match and sets the SQL text the statement stands for
+      via `[[grammar_statement_set_sql]]`. The callback runs during parsing: it must not run queries, and it may run
+      several times for one statement, e.g. when a prepared statement is parsed again.
+    parameters:
+      grammar_extension:
+        type: grammar_extension
+        description: The grammar extension to add the statement rule to.
+      definition:
+        type: char
+        indirection: 1
+        const: true
+        kind: IN
+        description: The rule definition. Borrowed and copied.
+      definition_length:
+        type: idx
+        description: The length of `definition` in bytes. `definition` must be valid UTF-8, need not be null-terminated,
+          and may be NULL only when this is 0.
+      callback:
+        type: grammar_statement_callback
+        description: The callback that turns a match of the rule into SQL text. Required.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  #---------------------------------------------------------------------------------------------------------------------
+  # Callback Functions
+  #---------------------------------------------------------------------------------------------------------------------
+  grammar_statement_get_user_data:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-18"]
+    description: Retrieves the user data set via `[[grammar_extension_set_user_data]]`.
+    parameters:
+      info:
+        type: grammar_statement_info
+        description: The statement info handle.
+      data:
+        type: void
+        indirection: 2
+        kind: OUT
+        description: Receives the user data pointer, or null if none was set.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  grammar_statement_get_match:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-18"]
+    description: |
+      Retrieves the match of the statement rule: the root of the match tree, named after the rule.
+    parameters:
+      info:
+        type: grammar_statement_info
+        description: The statement info handle.
+      match:
+        type: grammar_match
+        indirection: 1
+        kind: OUT_BORROW
+        description: Receives the borrowed root match. Valid only for the duration of the callback.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  grammar_statement_set_sql:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-18"]
+    description: |
+      Sets the SQL text the statement stands for.
+
+      The text is in DuckDB's dialect and must contain exactly one statement; it is parsed with the grammar the
+      statement was matched with, so it may use the syntax of active grammar extensions too. The text is borrowed and
+      copied. Calling this again replaces the previous text. A callback that returns without setting the text, or sets
+      text that does not parse as exactly one statement, fails the parse of the statement.
+    parameters:
+      info:
+        type: grammar_statement_info
+        description: The statement info handle.
+      sql:
+        type: char
+        indirection: 1
+        const: true
+        kind: IN
+        description: The SQL text. Borrowed and copied.
+      sql_length:
+        type: idx
+        description: The length of `sql` in bytes. `sql` need not be null-terminated and may be NULL only when this is
+          0.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  #---------------------------------------------------------------------------------------------------------------------
+  # Match Functions
+  #---------------------------------------------------------------------------------------------------------------------
+  grammar_match_get_rule_name:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-18"]
+    description: |
+      Retrieves the name of the rule the node matched, e.g. `MyLocation` or `StringLiteral`; empty for an unnamed node,
+      such as a parenthesized sequence or a literal keyword. An optional, a choice or a repetition of a single rule
+      reference carries the name of that rule.
+    parameters:
+      match:
+        type: grammar_match
+        description: The match node.
+      name:
+        type: char
+        indirection: 2
+        const: true
+        kind: OUT_BORROW
+        description: Receives a borrowed pointer to the name. Valid only for the duration of the callback.
+      name_length:
+        type: idx
+        indirection: 1
+        kind: OUT
+        description: Receives the length of `*name` in bytes. `*name` is not guaranteed to be null-terminated.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  grammar_match_get_text:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-18"]
+    description: |
+      Retrieves the source text the node matched, exactly as written in the statement: from the start of its first token
+      to the end of its last, comments and whitespace in between included. Empty for a node that matched no tokens, such
+      as an absent optional.
+    parameters:
+      match:
+        type: grammar_match
+        description: The match node.
+      text:
+        type: char
+        indirection: 2
+        const: true
+        kind: OUT_BORROW
+        description: Receives a borrowed pointer to the text. Valid only for the duration of the callback.
+      text_length:
+        type: idx
+        indirection: 1
+        kind: OUT
+        description: Receives the length of `*text` in bytes. `*text` is not guaranteed to be null-terminated.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  grammar_match_get_child_count:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-18"]
+    description: |
+      Retrieves the number of children of the node: one per element of a sequence or per repetition, one for a choice
+      (the alternative that matched) or a present optional, and none for an absent optional or a single token.
+    parameters:
+      match:
+        type: grammar_match
+        description: The match node.
+      count:
+        type: idx
+        indirection: 1
+        kind: OUT
+        description: Receives the number of children.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  grammar_match_get_child:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-18"]
+    description: |
+      Retrieves a child of the node, in source order. Fails with `ERROR_INPUT_INVALID` when `index` is out of range.
+    parameters:
+      match:
+        type: grammar_match
+        description: The match node.
+      index:
+        type: idx
+        description: The child index in [0, child count).
+      child:
+        type: grammar_match
+        indirection: 1
+        kind: OUT_BORROW
+        description: Receives the borrowed child. Valid only for the duration of the callback.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  #---------------------------------------------------------------------------------------------------------------------
+  # Register
+  #---------------------------------------------------------------------------------------------------------------------
+  instance_register_grammar_extension:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-18"]
+    description: |
+      Registers the grammar extension on the instance, making it available to the `active_grammar_extensions` setting
+      under its name.
+
+      Registering does not activate the syntax by itself. Registration is not transactional, requires a name and at
+      least one statement rule, and fails when the name is taken. The grammar extension must have been created through a
+      factory of the same instance, and can be registered only once. The caller still owns the handle after registration
+      and must destroy it with `[[grammar_extension_destroy]]`, which does not affect the registered grammar extension.
+    role: method
+    belongs_to: instance
+    parameters:
+      instance:
+        type: instance
+        description: The instance to register on.
+      grammar_extension:
+        type: grammar_extension
+        description: The grammar extension to register.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  extension_register_grammar_extension:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-18"]
+    description: |
+      Registers the grammar extension on the loading extension's instance, making it available to the
+      `active_grammar_extensions` setting under its name.
+
+      Use this from the extension's load callback. Registration follows the rules of
+      `[[instance_register_grammar_extension]]`.
+    role: method
+    belongs_to: extension
+    parameters:
+      extension:
+        type: extension
+        description: The loading extension.
+      grammar_extension:
+        type: grammar_extension
+        description: The grammar extension to register.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  #---------------------------------------------------------------------------------------------------------------------
+  # Destroy
+  #---------------------------------------------------------------------------------------------------------------------
+  grammar_extension_destroy:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-18"]
+    description: |
+      Destroys the grammar extension, releasing its resources.
+
+      Null-safe: passing a null pointer or null handle is a no-op. The handle is set to null on return to prevent
+      double-destruction. Destroying the handle after registration does not affect the registered grammar extension.
+    parameters:
+      grammar_extension:
+        type: grammar_extension
+        description: The grammar extension to destroy.
+        indirection: 1
+    return_type: ERROR

@@ -211,6 +211,10 @@ struct HandleTraits<ReplacementScan> {
 	using handle = duckdb_v2_replacement_scan_handle;
 };
 template <>
+struct HandleTraits<GrammarExtension> {
+	using handle = duckdb_v2_grammar_extension_handle;
+};
+template <>
 struct HandleTraits<QualifiedName> {
 	using handle = duckdb_v2_qname_handle;
 };
@@ -1509,6 +1513,16 @@ auto Instance::Register(LogSink &log_sink) -> void {
 auto Extension::Register(LogSink &log_sink) -> void {
 	log_sink.PrepareRegistration();
 	CheckedAPICall(duckdb_v2_extension_register_log_sink, handle(), log_sink.handle());
+}
+
+auto Instance::Register(GrammarExtension &grammar_extension) -> void {
+	grammar_extension.PrepareRegistration();
+	CheckedAPICall(duckdb_v2_instance_register_grammar_extension, handle(), grammar_extension.handle());
+}
+
+auto Extension::Register(GrammarExtension &grammar_extension) -> void {
+	grammar_extension.PrepareRegistration();
+	CheckedAPICall(duckdb_v2_extension_register_grammar_extension, handle(), grammar_extension.handle());
 }
 
 auto Instance::Register(IndexType &index_type) -> void {
@@ -9453,6 +9467,201 @@ auto ReplacementScan::Input::SetAlias(std::string_view alias) -> void {
 
 auto ReplacementScan::Input::GetContext() -> Context & {
 	return context;
+}
+
+//----------------------------------------------------------------------------------------------------------------------
+// Grammar Extension
+//----------------------------------------------------------------------------------------------------------------------
+
+namespace {
+
+// The callback table of one registered grammar extension: rides the C user_data slot so the trampoline can find the
+// callback of the statement rule that matched; the user's own slot (SetUserData) rides inside it.
+struct GrammarExtensionInfo {
+	std::vector<std::pair<std::string, GrammarExtension::StatementCallback>> statements;
+	detail::UserData user_data;
+
+	GrammarExtensionInfo(std::vector<std::pair<std::string, GrammarExtension::StatementCallback>> statements,
+	                     detail::UserData user_data)
+	    : statements(std::move(statements)), user_data(std::move(user_data)) {
+	}
+
+	bool operator==(const GrammarExtensionInfo &other) const {
+		return statements == other.statements && user_data.get() == other.user_data.get();
+	}
+};
+
+auto GetGrammarExtensionInfo(duckdb_v2_grammar_statement_info_handle info) -> const GrammarExtensionInfo & {
+	void *user_data = nullptr;
+	CheckedAPICall(duckdb_v2_grammar_statement_get_user_data, info, &user_data);
+	return *static_cast<const GrammarExtensionInfo *>(user_data);
+}
+
+void GrammarStatementTrampoline(duckdb_v2_grammar_statement_info_handle info, duckdb_v2_error_info_handle *err) {
+	WithExceptionGuard(err, [&]() {
+		auto &extension = GetGrammarExtensionInfo(info);
+		auto input = detail::HandleFactory::Make<GrammarExtension::StatementInput>(static_cast<void *>(info));
+		auto rule_name = input.GetMatch().GetRuleName();
+		for (auto &statement : extension.statements) {
+			if (statement.first == rule_name) {
+				statement.second(input);
+				return;
+			}
+		}
+		throw InvalidInputException("no statement callback for grammar rule \"" + std::string(rule_name) + "\"");
+	});
+}
+
+// The name a rule definition `Name <- Expression` defines, as the C API derives it.
+auto GetGrammarRuleName(const std::string &definition) -> std::string {
+	auto arrow = definition.find("<-");
+	auto name = definition.substr(0, arrow == std::string::npos ? 0 : arrow);
+	auto begin = name.find_first_not_of(" \t\r\n");
+	auto end = name.find_last_not_of(" \t\r\n");
+	return begin == std::string::npos ? std::string() : name.substr(begin, end - begin + 1);
+}
+
+void FindGrammarMatches(const GrammarExtension::Match &match, std::string_view rule_name, bool first_only,
+                        std::vector<GrammarExtension::Match> &result) {
+	auto count = match.GetChildCount();
+	for (idx_t i = 0; i < count; i++) {
+		if (first_only && !result.empty()) {
+			return;
+		}
+		auto child = match.GetChild(i);
+		if (child.GetRuleName() == rule_name) {
+			// An optional or a choice carries the name of the rule it holds: hand out the rule's own node
+			while (child.GetChildCount() == 1) {
+				auto inner = child.GetChild(0);
+				if (inner.GetRuleName() != rule_name) {
+					break;
+				}
+				child = inner;
+			}
+			result.push_back(child);
+		} else {
+			FindGrammarMatches(child, rule_name, first_only, result);
+		}
+	}
+}
+
+} // namespace
+
+GrammarExtension::GrammarExtension(void *impl) : detail::Handle<GrammarExtension>(impl) {
+}
+
+GrammarExtension::~GrammarExtension() {
+	auto _h = handle();
+	duckdb_v2_grammar_extension_destroy(&_h);
+}
+
+auto GrammarExtension::Create(Factory &factory) -> GrammarExtension {
+	duckdb_v2_grammar_extension_handle _h = nullptr;
+	CheckedAPICall(duckdb_v2_grammar_extension_create, factory.handle(), &_h);
+	return detail::HandleFactory::Make<GrammarExtension>(_h);
+}
+
+auto GrammarExtension::SetName(const std::string &name) & -> GrammarExtension & {
+	CheckedAPICall(duckdb_v2_grammar_extension_set_name, handle(), name.data(), name.size());
+	return *this;
+}
+
+auto GrammarExtension::SetDescription(const std::string &description) & -> GrammarExtension & {
+	CheckedAPICall(duckdb_v2_grammar_extension_set_description, handle(), description.data(), description.size());
+	return *this;
+}
+
+auto GrammarExtension::AddRule(const std::string &definition) & -> GrammarExtension & {
+	CheckedAPICall(duckdb_v2_grammar_extension_add_rule, handle(), definition.data(), definition.size());
+	return *this;
+}
+
+auto GrammarExtension::AddStatement(const std::string &definition, StatementCallback callback) & -> GrammarExtension & {
+	if (!callback) {
+		throw InvalidInputException("a statement rule needs a callback");
+	}
+	CheckedAPICall(duckdb_v2_grammar_extension_add_statement, handle(), definition.data(), definition.size(),
+	               GrammarStatementTrampoline);
+	statements.emplace_back(GetGrammarRuleName(definition), callback);
+	return *this;
+}
+
+auto GrammarExtension::SetUserDataInternal(void *data, void (*destructor)(void *)) -> void {
+	user_data = detail::UserData(data, destructor);
+}
+
+auto GrammarExtension::PrepareRegistration() -> void {
+	auto info = std::unique_ptr<GrammarExtensionInfo>(new GrammarExtensionInfo(statements, std::move(user_data)));
+	duckdb_v2_opaque opaque {info.get(), detail::TypedDelete<GrammarExtensionInfo>,
+	                         detail::TypedEquals<GrammarExtensionInfo>};
+	CheckedAPICall(duckdb_v2_grammar_extension_set_user_data, handle(), &opaque);
+	// The grammar extension owns the table now.
+	info.release(); // NOLINT(bugprone-unused-return-value)
+}
+
+auto GrammarExtension::Match::GetRuleName() const -> std::string_view {
+	const char *data = nullptr;
+	idx_t length = 0;
+	CheckedAPICall(duckdb_v2_grammar_match_get_rule_name, static_cast<duckdb_v2_grammar_match_handle>(match), &data,
+	               &length);
+	return data ? std::string_view(data, length) : std::string_view();
+}
+
+auto GrammarExtension::Match::GetText() const -> std::string_view {
+	const char *data = nullptr;
+	idx_t length = 0;
+	CheckedAPICall(duckdb_v2_grammar_match_get_text, static_cast<duckdb_v2_grammar_match_handle>(match), &data,
+	               &length);
+	return data ? std::string_view(data, length) : std::string_view();
+}
+
+auto GrammarExtension::Match::GetChildCount() const -> idx_t {
+	idx_t count = 0;
+	CheckedAPICall(duckdb_v2_grammar_match_get_child_count, static_cast<duckdb_v2_grammar_match_handle>(match), &count);
+	return count;
+}
+
+auto GrammarExtension::Match::GetChild(idx_t index) const -> Match {
+	duckdb_v2_grammar_match_handle child = nullptr;
+	CheckedAPICall(duckdb_v2_grammar_match_get_child, static_cast<duckdb_v2_grammar_match_handle>(match), index,
+	               &child);
+	return Match(static_cast<void *>(child));
+}
+
+auto GrammarExtension::Match::FindAll(std::string_view rule_name) const -> std::vector<Match> {
+	std::vector<Match> result;
+	FindGrammarMatches(*this, rule_name, false, result);
+	return result;
+}
+
+auto GrammarExtension::Match::Find(std::string_view rule_name) const -> std::optional<Match> {
+	std::vector<Match> result;
+	FindGrammarMatches(*this, rule_name, true, result);
+	if (result.empty()) {
+		return std::nullopt;
+	}
+	return result[0];
+}
+
+void *GrammarExtension::StatementInput::GetUserDataInternal() const {
+	auto &extension = GetGrammarExtensionInfo(static_cast<duckdb_v2_grammar_statement_info_handle>(info));
+	auto ptr = extension.user_data.get();
+	if (!ptr) {
+		throw InvalidInputException("no user data was set; call GrammarExtension::SetUserData before Register");
+	}
+	return ptr;
+}
+
+auto GrammarExtension::StatementInput::GetMatch() const -> Match {
+	duckdb_v2_grammar_match_handle match = nullptr;
+	CheckedAPICall(duckdb_v2_grammar_statement_get_match, static_cast<duckdb_v2_grammar_statement_info_handle>(info),
+	               &match);
+	return detail::HandleFactory::Make<Match>(static_cast<void *>(match));
+}
+
+auto GrammarExtension::StatementInput::SetSql(std::string_view sql) -> void {
+	CheckedAPICall(duckdb_v2_grammar_statement_set_sql, static_cast<duckdb_v2_grammar_statement_info_handle>(info),
+	               sql.data(), sql.size());
 }
 
 //----------------------------------------------------------------------------------------------------------------------
