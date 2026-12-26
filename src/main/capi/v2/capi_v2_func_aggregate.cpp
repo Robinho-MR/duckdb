@@ -2,18 +2,25 @@
 #include "duckdb/main/capi_v2/capi_v2_function_internal.hpp"
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_entry/aggregate_function_catalog_entry.hpp"
-#include "duckdb/function/function_binder.hpp"
 #include "duckdb/common/types/column/column_data_collection.hpp"
 #include "duckdb/execution/execution_context.hpp"
 #include "duckdb/function/aggregate_function.hpp"
 #include "duckdb/function/aggregate_function_input.hpp"
 #include "duckdb/function/aggregate_state.hpp"
 #include "duckdb/function/aggregate_state_layout.hpp"
+#include "duckdb/function/function_binder.hpp"
+#include "duckdb/optimizer/aggregate_rewrite.hpp"
+#include "duckdb/parser/expression/function_expression.hpp"
+#include "duckdb/parser/expression/parameter_expression.hpp"
 #include "duckdb/storage/arena_allocator.hpp"
 #include "duckdb/storage/statistics/node_statistics.hpp"
 #include "duckdb/parser/parsed_data/create_aggregate_function_info.hpp"
+#include "duckdb/parser/parser.hpp"
+#include "duckdb/planner/binder.hpp"
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
 #include "duckdb/planner/expression/bound_cast_expression.hpp"
+#include "duckdb/planner/expression/bound_columnref_expression.hpp"
+#include "duckdb/planner/expression_binder.hpp"
 
 namespace duckdb::capiv2 {
 
@@ -42,6 +49,11 @@ public:
 	DUCKDB_V2_AGGREGATE_STATE_LAYOUT state_layout = DUCKDB_V2_AGGREGATE_STATE_LAYOUT_NONE;
 	// The values the arguments are rebound with when an exported state is read back, by argument index
 	map<idx_t, Value> state_constants;
+	// Whether the call is computed from the frequencies of its argument's values, and the SQL that computes it
+	bool has_frequency_expression = false;
+	string frequency_expression;
+	// The SQL for calls with an ORDER BY, empty when the frequencies do not depend on the order
+	string ordered_frequency_expression;
 
 	auto Copy() const -> unique_ptr<FunctionData> override {
 		auto copy = make_uniq<CV2AggregateFunctionData>();
@@ -50,13 +62,19 @@ public:
 		copy->state_type = state_type;
 		copy->state_layout = state_layout;
 		copy->state_constants = state_constants;
+		copy->has_frequency_expression = has_frequency_expression;
+		copy->frequency_expression = frequency_expression;
+		copy->ordered_frequency_expression = ordered_frequency_expression;
 		return std::move(copy);
 	}
 
 	auto Equals(const FunctionData &other) const -> bool override {
 		const auto &other_data = other.Cast<CV2AggregateFunctionData>();
 		if (function != other_data.function || state_layout != other_data.state_layout ||
-		    state_type != other_data.state_type || !StateConstantsEqual(state_constants, other_data.state_constants)) {
+		    state_type != other_data.state_type || !StateConstantsEqual(state_constants, other_data.state_constants) ||
+		    has_frequency_expression != other_data.has_frequency_expression ||
+		    frequency_expression != other_data.frequency_expression ||
+		    ordered_frequency_expression != other_data.ordered_frequency_expression) {
 			return false;
 		}
 		if (!handle && !other_data.handle) {
@@ -571,6 +589,220 @@ static auto CheckConcreteReturnType(const BoundAggregateFunction &bound_function
 	}
 }
 
+//===--------------------------------------------------------------------===//
+// Frequency expressions
+//===--------------------------------------------------------------------===//
+
+//! The columns a frequency expression reads, by placeholder: the value, its frequency and, for an ordered call, its
+//! smallest sort key
+struct CV2FrequencyColumns {
+	unique_ptr<Expression> value;
+	unique_ptr<Expression> frequency;
+	unique_ptr<Expression> order_key;
+};
+
+//! Binds a frequency expression. The outer binder collects its aggregates and binds the scalar functions that combine
+//! them; the arguments of each aggregate are bound by an inner binder, which reads the placeholders.
+class CV2FrequencyBinder final : public ExpressionBinder {
+public:
+	CV2FrequencyBinder(Binder &binder, ClientContext &context, const CV2FrequencyColumns &columns,
+	                   optional_ptr<vector<unique_ptr<Expression>>> aggregates, TableIndex aggregate_index,
+	                   optional_ptr<const Expression> filter)
+	    : ExpressionBinder(binder, context), columns(columns), aggregates(aggregates), aggregate_index(aggregate_index),
+	      filter(filter) {
+	}
+
+	BindResult BindExpression(const ParsedExpression &expr, idx_t depth, bool root_expression) override {
+		switch (expr.GetExpressionClass()) {
+		case ExpressionClass::PARAMETER:
+			return BindPlaceholder(expr.Cast<ParameterExpression>());
+		case ExpressionClass::SUBQUERY:
+			return BindResult(BinderException("a frequency expression cannot contain a subquery"));
+		case ExpressionClass::WINDOW:
+			return BindResult(BinderException("a frequency expression cannot contain a window function"));
+		default:
+			return ExpressionBinder::BindExpression(expr, depth, root_expression);
+		}
+	}
+
+protected:
+	BindResult BindAggregate(const FunctionExpression &expr, AggregateFunctionCatalogEntry &function,
+	                         idx_t depth) override {
+		if (!aggregates) {
+			return BindResult(BinderException("aggregates cannot be nested in a frequency expression"));
+		}
+		if (expr.Distinct() || expr.Filter() || (expr.OrderBy() && !expr.OrderBy()->orders.empty()) ||
+		    expr.ExportState()) {
+			return BindResult(BinderException("the aggregate %s in a frequency expression cannot have DISTINCT, "
+			                                  "FILTER, ORDER BY or EXPORT_STATE",
+			                                  expr.FunctionName()));
+		}
+		CV2FrequencyBinder argument_binder(binder, context, columns, nullptr, aggregate_index, nullptr);
+		vector<unique_ptr<Expression>> children;
+		for (auto &argument : expr.GetArguments()) {
+			if (argument.HasName()) {
+				return BindResult(BinderException("the aggregate %s in a frequency expression cannot take named "
+				                                  "arguments",
+				                                  expr.FunctionName()));
+			}
+			children.push_back(argument_binder.Bind(argument.GetExpression()));
+		}
+		FunctionBinder function_binder(binder);
+		ErrorData error;
+		auto aggregate = function_binder.BindAggregateFunction(function, std::move(children), error,
+		                                                       filter ? filter->Copy() : nullptr);
+		if (!aggregate) {
+			return BindResult(std::move(error));
+		}
+		// an aggregate that occurs more than once is computed once
+		optional_idx index;
+		for (idx_t i = 0; i < aggregates->size(); i++) {
+			if ((*aggregates)[i]->Equals(*aggregate)) {
+				index = i;
+				break;
+			}
+		}
+		if (!index.IsValid()) {
+			index = aggregates->size();
+			aggregates->push_back(std::move(aggregate));
+		}
+		auto &bound = *(*aggregates)[index.GetIndex()];
+		return BindResult(make_uniq<BoundColumnRefExpression>(
+		    bound.GetReturnType(), ColumnBinding(aggregate_index, ProjectionIndex(index.GetIndex()))));
+	}
+
+private:
+	BindResult BindPlaceholder(const ParameterExpression &expr) {
+		const auto &name = expr.Identifier();
+		optional_ptr<const Expression> column;
+		if (name == "value") {
+			column = columns.value.get();
+		} else if (name == "frequency") {
+			column = columns.frequency.get();
+		} else if (name == "order_key") {
+			if (!columns.order_key) {
+				return BindResult(BinderException("$order_key can only be read by the ordered frequency expression"));
+			}
+			column = columns.order_key.get();
+		} else {
+			return BindResult(BinderException("a frequency expression reads $value, $frequency and $order_key, not $%s",
+			                                  expr.Identifier()));
+		}
+		if (aggregates) {
+			return BindResult(BinderException("$%s can only be read inside an aggregate", expr.Identifier()));
+		}
+		return BindResult(column->Copy());
+	}
+
+	const CV2FrequencyColumns &columns;
+	//! The aggregates of the expression, or null while binding the arguments of one of them
+	optional_ptr<vector<unique_ptr<Expression>>> aggregates;
+	TableIndex aggregate_index;
+	//! The filter every aggregate gets
+	optional_ptr<const Expression> filter;
+};
+
+//! Binds a frequency expression into the aggregates it computes and the expression that combines their results
+static auto BindFrequencyExpression(ClientContext &context, const string &sql, const CV2FrequencyColumns &columns,
+                                    optional_ptr<const Expression> filter, TableIndex aggregate_index,
+                                    vector<unique_ptr<Expression>> &aggregates) -> unique_ptr<Expression> {
+	auto parser = Parser::GetBuiltinParser();
+	auto expressions = parser.ParseExpressionList(sql);
+	if (expressions.size() != 1) {
+		throw BinderException("a frequency expression must be a single expression");
+	}
+	// a binder of its own: the expression cannot see the columns of the query the call is in
+	auto binder = Binder::CreateBinder(context);
+	CV2FrequencyBinder expression_binder(*binder, context, columns, &aggregates, aggregate_index, filter);
+	auto result = expression_binder.Bind(*expressions[0]);
+	if (aggregates.empty()) {
+		throw BinderException("a frequency expression must contain an aggregate");
+	}
+	return result;
+}
+
+//! Binds the frequency expressions of a call site against columns of the types the rewrite gives them, so that an
+//! error in them fails the bind
+static auto ValidateFrequencyExpressions(BindAggregateFunctionInput &input, const CV2AggregateFunctionData &data)
+    -> void {
+	auto &bound_function = input.GetBoundFunction();
+	auto &arguments = input.GetArguments();
+	try {
+		if (arguments.size() != 1) {
+			throw BinderException("a call with a frequency expression takes exactly one argument, not %llu",
+			                      arguments.size());
+		}
+		// the argument is cast to the declared type after the bind
+		auto value_type = bound_function.GetArguments()[0];
+		if (value_type.id() == LogicalTypeId::ANY) {
+			value_type = arguments[0]->GetReturnType();
+		}
+		const TableIndex placeholder_index(0);
+		for (const bool ordered : {false, true}) {
+			const auto &sql = ordered ? data.ordered_frequency_expression : data.frequency_expression;
+			if (sql.empty()) {
+				continue;
+			}
+			CV2FrequencyColumns columns;
+			columns.value =
+			    make_uniq<BoundColumnRefExpression>(value_type, ColumnBinding(placeholder_index, ProjectionIndex(0)));
+			columns.frequency = make_uniq<BoundColumnRefExpression>(
+			    LogicalType::BIGINT, ColumnBinding(placeholder_index, ProjectionIndex(1)));
+			if (ordered) {
+				columns.order_key = make_uniq<BoundColumnRefExpression>(
+				    LogicalType::BLOB, ColumnBinding(placeholder_index, ProjectionIndex(2)));
+			}
+			vector<unique_ptr<Expression>> aggregates;
+			auto result =
+			    BindFrequencyExpression(input.GetClientContext(), sql, columns, nullptr, TableIndex(1), aggregates);
+			if (result->GetReturnType() != bound_function.GetReturnType()) {
+				throw BinderException("the %sfrequency expression returns %s, but the call returns %s",
+				                      ordered ? "ordered " : "", result->GetReturnType().ToString(),
+				                      bound_function.GetReturnType().ToString());
+			}
+		}
+	} catch (std::exception &ex) {
+		ErrorData error(ex);
+		switch (error.Type()) {
+		case ExceptionType::INTERRUPT:
+		case ExceptionType::OUT_OF_MEMORY:
+		case ExceptionType::FATAL:
+		case ExceptionType::INTERNAL:
+			throw;
+		default:
+			break;
+		}
+		throw BinderException("Frequency expression of aggregate %s: %s", bound_function.GetName(), error.RawMessage());
+	}
+}
+
+//! Computes a call as the frequency expression over the counts of its argument's values
+static auto CV2FrequencyFinalize(FrequencyAggregateFinalizeInput &input) -> FrequencyAggregateFinalizeResult {
+	auto &aggregate = input.rewrite_input.aggregate;
+	const auto &data = aggregate.BindInfo()->Cast<CV2AggregateFunctionData>();
+	const bool ordered = input.order_key != nullptr;
+	CV2FrequencyColumns columns;
+	columns.value = std::move(input.value);
+	columns.frequency = std::move(input.frequency);
+	columns.order_key = std::move(input.order_key);
+	FrequencyAggregateFinalizeResult result;
+	result.result = BindFrequencyExpression(input.rewrite_input.context,
+	                                        ordered ? data.ordered_frequency_expression : data.frequency_expression,
+	                                        columns, input.filter.get(), input.aggregate_index, result.aggregates);
+	if (result.result->GetReturnType() != aggregate.GetReturnType()) {
+		throw InternalException("The frequency expression of %s returns %s, but the call returns %s",
+		                        aggregate.Function().GetName(), result.result->GetReturnType().ToString(),
+		                        aggregate.GetReturnType().ToString());
+	}
+	return result;
+}
+
+static auto CV2FrequencyRewrite(AggregateRewriteInput &input) -> unique_ptr<AggregateRewritePlan> {
+	const auto &data = input.aggregate.BindInfo()->Cast<CV2AggregateFunctionData>();
+	const bool retain_order = !data.ordered_frequency_expression.empty();
+	return FrequencyAggregateRewrite::Create(input, true, retain_order, CV2FrequencyFinalize);
+}
+
 static auto CV2AggregateBind(BindAggregateFunctionInput &input) -> unique_ptr<FunctionData> {
 	const auto &info = input.GetBoundFunction().GetExtraFunctionInfo().Cast<CV2AggregateFunctionInfo>();
 
@@ -605,6 +837,10 @@ static auto CV2AggregateBind(BindAggregateFunctionInput &input) -> unique_ptr<Fu
 		err.ThrowAsException();
 	}
 	CheckConcreteReturnType(bound_function);
+	if (result->has_frequency_expression) {
+		ValidateFrequencyExpressions(input, *result);
+		bound_function.SetRewriteCallback(CV2FrequencyRewrite, AggregateRewritePolicy::MANDATORY);
+	}
 
 	ResolveAnyArguments(input);
 	ApplyStateType(bound_function, info, *result);
@@ -1292,6 +1528,27 @@ DUCKDB_V2_ERROR duckdb_v2_aggregate_function_bind_set_property(duckdb_v2_aggrega
 	return WithErrorHandler(err, [&]() {
 		auto error_mode = GetCallSiteErrorMode(key, value, "bind");
 		Convert(info)->in_input->GetBoundFunction().SetErrorMode(error_mode);
+	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_aggregate_function_bind_set_frequency_expression(
+    duckdb_v2_aggregate_function_bind_info_handle info, const char *expression, idx_t expression_length,
+    const char *ordered_expression, idx_t ordered_expression_length, duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_STR_ARG(expression, expression_length);
+	DUCKDB_CHECK_STR_ARG(ordered_expression, ordered_expression_length);
+	return WithErrorHandler(err, [&]() {
+		auto &data = *Convert(info)->out_data;
+		if (expression_length == 0) {
+			throw duckdb::InvalidInputException("The frequency expression cannot be empty");
+		}
+		if (data.has_frequency_expression) {
+			throw duckdb::InvalidInputException("The frequency expression of the call site was already set");
+		}
+		data.has_frequency_expression = true;
+		data.frequency_expression = duckdb::string(expression, expression_length);
+		data.ordered_frequency_expression =
+		    duckdb::string(ordered_expression ? ordered_expression : "", ordered_expression_length);
 	});
 }
 

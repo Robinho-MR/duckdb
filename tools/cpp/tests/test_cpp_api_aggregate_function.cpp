@@ -724,3 +724,73 @@ TEST_CASE("Stable C++API: aggregate states keep their strings in the state arena
 	                                    "FROM strs WINDOW w AS (ORDER BY r ROWS UNBOUNDED PRECEDING)) "
 	                                    "WHERE a IS DISTINCT FROM m")) == std::vector<int64_t> {0});
 }
+
+namespace {
+
+// The EXPLAIN output of a query, as one string.
+std::string FrequencyPlan(Connection &conn, const std::string &sql) {
+	std::string plan;
+	auto result = conn.Execute("EXPLAIN " + sql);
+	while (auto chunk = result.FetchChunk()) {
+		auto view = chunk.GetVector(1).GetView();
+		for (idx_t i = 0; i < chunk.GetRowCount(); i++) {
+			plan += std::string(view.Data<varchar_t>()[view.SelAt(i)].view());
+		}
+	}
+	return plan;
+}
+
+// cpp_freq_sum(INTEGER) -> BIGINT sums its argument; its bind declares the sum over the value counts too.
+void FrequencySumBind(AggregateFunction::BindInput &input) {
+	input.SetFrequencyExpression("COALESCE(sum($value * $frequency), 0)::BIGINT");
+	bind_runs++;
+}
+
+void BrokenFrequencyBind(AggregateFunction::BindInput &input) {
+	input.SetFrequencyExpression("sum($weight)::BIGINT");
+}
+
+} // namespace
+
+TEST_CASE("Stable C++API: aggregate function computed from value frequencies", "[cpp_api]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	auto &factory = conn.GetFactory();
+	const auto integer = factory.ParseType("INTEGER");
+	const auto bigint = factory.ParseType("BIGINT");
+
+	auto register_sum = [&](const char *name, void (*bind)(AggregateFunction::BindInput &)) {
+		auto function = AggregateFunction::Create(conn.GetFactory());
+		function.SetName(name)
+		    .SetBindCallback(bind)
+		    .SetSizeCallback(SumSize)
+		    .SetInitCallback(SumInit)
+		    .SetUpdateCallback(SumUpdate)
+		    .SetCombineCallback(SumCombine)
+		    .SetFinalizeCallback(SumFinalize);
+		function.GetSignature().AddParameter("a", integer).SetReturnType(bigint);
+		conn.Register(function);
+	};
+	register_sum("cpp_freq_sum", FrequencySumBind);
+	register_sum("cpp_broken_freq_sum", BrokenFrequencyBind);
+
+	bind_runs = 0;
+	const std::string query = "SELECT cpp_freq_sum((r % 7)::INTEGER) FROM range(5000) t(r) GROUP BY r % 3";
+	auto plan = FrequencyPlan(conn, query);
+	INFO(plan);
+	// grouped by the value first, then the declared expression over those counts
+	REQUIRE(plan.find("count_star()") != std::string::npos);
+	REQUIRE(bind_runs >= 1);
+
+	REQUIRE(CollectBigInts(conn.Execute("SELECT sum(s)::BIGINT FROM (" + query + ") t(s)")) ==
+	        CollectBigInts(conn.Execute("SELECT sum(r % 7)::BIGINT FROM range(5000) t(r)")));
+	// a window runs the callbacks, with the same result
+	REQUIRE(CollectBigInts(conn.Execute("SELECT cpp_freq_sum((r % 7)::INTEGER) OVER () FROM range(5000) t(r) "
+	                                    "LIMIT 1")) ==
+	        CollectBigInts(conn.Execute("SELECT sum(r % 7)::BIGINT FROM range(5000) t(r)")));
+
+	REQUIRE_THROWS_MATCHES(conn.Execute("SELECT cpp_broken_freq_sum(1)").Drain(), Exception,
+	                       HasErrorCode(DUCKDB_V2_ERROR_QUERY_BINDER));
+	REQUIRE_THROWS_WITH(conn.Execute("SELECT cpp_broken_freq_sum(1)").Drain(),
+	                    Catch::Contains("cpp_broken_freq_sum") && Catch::Contains("not $weight"));
+}

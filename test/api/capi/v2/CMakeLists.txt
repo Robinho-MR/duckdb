@@ -42,6 +42,7 @@ add_library_unity(
   test_capi_v2_query.cpp
   test_capi_v2_replacement_scan.cpp
   test_capi_v2_result.cpp
+  test_capi_v2_aggregate_frequency.cpp
   test_capi_v2_aggregate_function.cpp
   test_capi_v2_aggregate_replace_call.cpp
   test_capi_v2_aggregate_window.cpp
