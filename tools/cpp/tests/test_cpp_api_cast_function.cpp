@@ -900,3 +900,46 @@ TEST_CASE("Stable C++API: a cast through VARIANT to a failing registered cast re
 	            "SELECT count(*)::INTEGER FROM input WHERE TRY(CAST([CAST(value AS VARIANT)] AS VARCHAR)) IS NULL")) ==
 	        std::vector<std::optional<int32_t>> {2});
 }
+
+namespace {
+
+// VARCHAR -> TEXTLEN: the length of the text, read through the values of the argument
+void TextToLengthImpl(ScalarFunction::ExecInput &input) {
+	auto in = input.GetArg(0);
+	auto out = input.GetResult();
+	REQUIRE(in.GetSize() == input.GetRowCount());
+	auto validity = out.GetValidityMutable();
+	auto *values = out.GetDataMutable<int32_t>();
+	for (idx_t i = 0; i < input.GetRowCount(); i++) {
+		auto value = in.GetValue(i);
+		if (value.IsNull()) {
+			validity.SetInvalid(i);
+			continue;
+		}
+		values[i] = static_cast<int32_t>(value.Get<varchar_t>().view().size());
+	}
+}
+
+} // namespace
+
+TEST_CASE("Stable C++API: a cast that a nested cast runs gets an argument of its rows", "[cpp_api]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	auto &factory = conn.GetFactory();
+	auto integer = factory.ParseType("INTEGER");
+	auto type = CustomType::Create(factory);
+	type.SetName("TEXTLEN").SetBaseType(integer);
+	conn.Register(type);
+	auto varchar = factory.ParseType("VARCHAR");
+	auto textlen = integer.WithAlias(factory, "TEXTLEN");
+	auto pair = MakeCastPair(conn, "text_to_length", varchar, textlen, TextToLengthImpl, TextToLengthImpl);
+	RegisterPair(conn, pair, varchar, textlen);
+
+	// the child casts of VARCHAR -> STRUCT and VARCHAR -> LIST run the cast on vectors of their own
+	REQUIRE(CollectMaybeInts(conn.Execute("SELECT sum(TRY_CAST(v AS STRUCT(f TEXTLEN)).f::INTEGER)::INTEGER FROM "
+	                                      "(VALUES (NULL::VARCHAR), ('{f: abc}'), ('{f: NULL}')) t(v)")) ==
+	        std::vector<std::optional<int32_t>> {3});
+	REQUIRE(CollectMaybeInts(conn.Execute("SELECT sum(list_sum(CAST(v AS TEXTLEN[])::INTEGER[]))::INTEGER FROM "
+	                                      "(VALUES (NULL::VARCHAR), ('[ab, c]')) t(v)")) ==
+	        std::vector<std::optional<int32_t>> {3});
+}
