@@ -5173,6 +5173,7 @@ public:
 	class StatsInput;
 	class MetricsInput;
 	class ToStringInput;
+	class ProjectionExpressionInput;
 
 	/// Whether, and how, the scan is partitioned by a set of columns. Reported from the partitioning callback.
 	enum class PartitionInfo : uint8_t {
@@ -5229,6 +5230,10 @@ public:
 	/// modify shared state without synchronization, and an error it throws there fails the query. Optional; unstable
 	/// API.
 	using ToStringCallback = void (*)(ToStringInput &input);
+	/// Called while the query is optimized when the query uses a column only as the single argument of one scalar
+	/// function, e.g. `strlen(s)`; accepting makes the scan produce the result of that function in place of the
+	/// column. Requires projection pushdown. See `ProjectionExpressionInput`. Optional; unstable API.
+	using ProjectionExpressionCallback = void (*)(ProjectionExpressionInput &input);
 
 	/// A column a function can produce next to the columns it declares in bind: a query asks for it by name.
 	enum class VirtualColumn : uint8_t {
@@ -5338,6 +5343,10 @@ public:
 	/// Lets the function describe a bound call in query plans: see `ToStringCallback`. Unstable API.
 	auto SetToStringCallback(ToStringCallback callback) & -> TableFunction &;
 
+	/// Lets the scan produce the result of a scalar function of a column in place of the column: see
+	/// `ProjectionExpressionCallback`. Unstable API.
+	auto SetProjectionExpressionCallback(ProjectionExpressionCallback callback) & -> TableFunction &;
+
 	/// Where the input of the function's operator comes from; see `SetOperator`.
 	enum class OperatorInput : uint8_t {
 		/// The positional arguments of a call are the columns of the input, one row per set of arguments.
@@ -5383,6 +5392,7 @@ private:
 	StatsCallback stats_callback = nullptr;
 	MetricsCallback metrics_callback = nullptr;
 	ToStringCallback to_string_callback = nullptr;
+	ProjectionExpressionCallback projection_expression_callback = nullptr;
 	detail::UserData user_data;
 	//! The data source the function scans with, which holds the callbacks of the scan
 	std::shared_ptr<void> data_source;
@@ -6140,6 +6150,59 @@ public:
 		}
 
 		void *args;
+
+		void *GetBindDataInternal() const;
+		void *GetUserDataInternal() const;
+	};
+
+	/// What the projection expression callback works with. Borrowed, valid only for the callback duration.
+	///
+	/// The engine offers a scalar function the query applies to a column, whose only argument is the column, and
+	/// never a cast. Not calling `Accept` declines, and the engine evaluates the function as usual. Once accepted, the
+	/// exec callback writes the result of the function for every row in place of the column, as `GetResultType`, and
+	/// the stats callback is no longer asked about the column. A function wrapped in a `MultiFileFunction` is asked
+	/// for a scan of a single file only, with the bind data of that file, and asked again whenever the scan binds the
+	/// file again: it must accept again, or the scan fails. Unstable API.
+	class ProjectionExpressionInput {
+		friend detail::HandleFactory;
+
+	public:
+		/// The bind data set via `BindInput::SetBindData`, mutable: the same object the init and exec callbacks later
+		/// receive, so an accepted expression can be recorded in it for the scan to produce.
+		/// @throws InvalidInputException When none was set.
+		template <class T>
+		auto GetBindData() const -> T & {
+			return *static_cast<T *>(GetBindDataInternal());
+		}
+
+		/// The user data set via `TableFunction::SetUserData`.
+		/// @throws InvalidInputException When none was set.
+		template <class T>
+		auto GetUserData() const -> T & {
+			return *static_cast<T *>(GetUserDataInternal());
+		}
+
+		/// The name of the scalar function, e.g. `strlen` or `octet_length`.
+		auto GetFunctionName() const -> std::string;
+		/// The declared column (in `BindInput::AddResultColumn` order) the function is applied to.
+		auto GetColumnIndex() const -> idx_t;
+		/// The type the function takes its argument as, e.g. VARCHAR for `strlen`, BLOB for `octet_length`.
+		auto GetArgumentType() const -> LogicalType;
+		/// The type of the result, which the scan produces for the column once accepted.
+		auto GetResultType() const -> LogicalType;
+		/// Accepts: the scan produces the result of the function in place of the column.
+		auto Accept() -> void;
+
+		/// The query's context. Borrowed, valid only for the callback duration.
+		auto GetContext() -> Context &;
+
+	private:
+		ProjectionExpressionInput(void *args, void *context)
+		    : args(args), context(detail::HandleFactory::Make<Context>(context)) {
+		}
+
+		void *args;
+		Context context;
 
 		void *GetBindDataInternal() const;
 		void *GetUserDataInternal() const;

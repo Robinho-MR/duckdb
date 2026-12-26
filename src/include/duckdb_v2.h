@@ -20375,6 +20375,15 @@ typedef struct _duckdb_v2_table_function_to_string_info {
 } * duckdb_v2_table_function_to_string_info_handle;
 
 /*!
+ * A borrowed opaque handle to the arguments supplied to a table function when the optimizer offers it a scalar function
+ * of one of its columns. The "projection expression" callback receives this handle, and can use it to inspect the
+ * function and the column it is applied to, and to accept producing its result in place of the column.
+ */
+typedef struct _duckdb_v2_table_function_projection_expression_info {
+	void *internal_ptr;
+} * duckdb_v2_table_function_projection_expression_info_handle;
+
+/*!
  * An owned opaque handle to a multi-file table function being built. A multi-file function wraps an already registered
  * table function that reads a single file, and adds everything that is needed to read many files at once on top of it:
  * globbing, lists of files, hive partitioning, the `filename` column, `union_by_name` and the like. Created with
@@ -20414,6 +20423,10 @@ typedef void (*duckdb_v2_table_function_stats_callback_fn)(duckdb_v2_table_funct
 
 typedef void (*duckdb_v2_table_function_to_string_callback_fn)(duckdb_v2_table_function_to_string_info_handle info,
                                                                duckdb_v2_error_info_handle *err);
+
+typedef void (*duckdb_v2_table_function_projection_expression_callback_fn)(
+    duckdb_v2_table_function_projection_expression_info_handle info, duckdb_v2_context_handle context,
+    duckdb_v2_error_info_handle *err);
 
 /* --- Functions for table --- */
 
@@ -21261,6 +21274,179 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_table_function_stats_get_column_index(
  */
 DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_table_function_stats_get_result_stats(
     duckdb_v2_table_function_stats_info_handle info, duckdb_v2_stats_handle *stats, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Sets the optional projection expression callback of the table function.
+ *
+ * The callback is invoked while the query is optimized, after the filter pushdown callback, when the query only uses a
+ * column of the function as the single argument of one scalar function, e.g. `strlen(s)` in `SELECT strlen(s) FROM
+ * f(...)`. When it accepts via `duckdb_v2_table_function_projection_expression_accept()`, the scan produces the result
+ * of that function in place of the column, as `duckdb_v2_table_function_projection_expression_get_result_type()`, and
+ * the engine no longer evaluates it: e.g. the lengths of strings that a reader knows without decoding them. The
+ * callback records what it accepted in the bind data, which the init and exec callbacks later receive. Not accepting
+ * declines, and the engine evaluates the function as usual.
+ *
+ * The engine only offers a function whose only argument is the column, and never a cast. It does not offer a column
+ * that a filter of the scan reads, nor a virtual column. The statistics callback is no longer asked about an accepted
+ * column, as its statistics describe the column as bound. Applies only to a function with projection pushdown (see
+ * `duckdb_v2_table_function_set_projection_pushdown()`).
+ *
+ * A function wrapped in a multi-file function (see `duckdb_v2_multi_file_function_set_single_file_function()`) is
+ * offered the expression only for a scan of a single file whose columns are those of the scan, with the bind data of
+ * that file. When the file is bound again for the same scan, e.g. when a prepared statement is executed once more, the
+ * callback is asked again with the new bind data, and must accept again: the scan fails otherwise.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param function The function to set the projection expression callback of.
+ * @param callback The projection expression callback to set.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_table_function_set_projection_expression_callback(
+    duckdb_v2_table_function_handle function, duckdb_v2_table_function_projection_expression_callback_fn callback,
+    duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves the user data set via `duckdb_v2_table_function_set_user_data()`, or null if none was set.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The projection expression info handle.
+ * @param data Receives the user data pointer.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_table_function_projection_expression_get_user_data(
+    duckdb_v2_table_function_projection_expression_info_handle info, void **data, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves the bind data set via `duckdb_v2_function_bind_set_bind_data()`, or null if none was set.
+ *
+ * This is the same object the init and exec callbacks later receive, so an expression the callback accepts can be
+ * recorded in it for the scan to produce.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The projection expression info handle.
+ * @param data Receives the bind data pointer.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_table_function_projection_expression_get_bind_data(
+    duckdb_v2_table_function_projection_expression_info_handle info, void **data, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves the name of the scalar function the query applies to the column, e.g. `strlen` or `octet_length`.
+ *
+ * The name is borrowed and valid only for the duration of the callback.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The projection expression info handle.
+ * @param name Receives a borrowed pointer to the function name. Valid only for the duration of the callback.
+ * @param name_length Receives the length of `*name` in bytes. `*name` is not guaranteed to be null-terminated.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_table_function_projection_expression_get_function_name(
+    duckdb_v2_table_function_projection_expression_info_handle info, const char **name, idx_t *name_length,
+    duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves the index of the column the function is applied to, among the columns the bind callback declared.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The projection expression info handle.
+ * @param index Receives the index of the column.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_table_function_projection_expression_get_column_index(
+    duckdb_v2_table_function_projection_expression_info_handle info, idx_t *index, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves the type the scalar function takes its argument as, e.g. VARCHAR for `strlen` and BLOB for `octet_length`.
+ * The column is converted to it when its type differs.
+ *
+ * The returned type is owned by the caller and must be destroyed via `duckdb_v2_logical_type_destroy()`.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The projection expression info handle.
+ * @param type Receives the argument type. Owned by the caller; destroy via `duckdb_v2_logical_type_destroy()`.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_table_function_projection_expression_get_argument_type(
+    duckdb_v2_table_function_projection_expression_info_handle info, duckdb_v2_logical_type_handle *type,
+    duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves the type of the result of the scalar function, e.g. BIGINT for `strlen`. An accepted column is produced as
+ * this type.
+ *
+ * The returned type is owned by the caller and must be destroyed via `duckdb_v2_logical_type_destroy()`.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The projection expression info handle.
+ * @param type Receives the result type. Owned by the caller; destroy via `duckdb_v2_logical_type_destroy()`.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_table_function_projection_expression_get_result_type(
+    duckdb_v2_table_function_projection_expression_info_handle info, duckdb_v2_logical_type_handle *type,
+    duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Accepts the expression: the scan produces its result in place of the column.
+ *
+ * The engine no longer evaluates the function, so the exec callback must write, for every row, what the function
+ * returns for the value of the column, NULL included, as the result type (see
+ * `duckdb_v2_table_function_projection_expression_get_result_type()`).
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The projection expression info handle.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_table_function_projection_expression_accept(
+    duckdb_v2_table_function_projection_expression_info_handle info, duckdb_v2_error_info_handle *err);
 #endif
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE

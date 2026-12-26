@@ -848,6 +848,14 @@ TEST_CASE("V2 operator: registration refusals", "[capi_v2][capi_v2_operator]") {
 	refuse("projection pushdown", table, [](duckdb_v2_table_function_handle function, duckdb_v2_operator_handle) {
 		duckdb_v2_table_function_set_projection_pushdown(function, true, nullptr);
 	});
+	refuse("a projection expression callback", table,
+	       [](duckdb_v2_table_function_handle function, duckdb_v2_operator_handle) {
+		       duckdb_v2_table_function_set_projection_expression_callback(
+		           function,
+		           [](duckdb_v2_table_function_projection_expression_info_handle, duckdb_v2_context_handle,
+		              duckdb_v2_error_info_handle *) {},
+		           nullptr);
+	       });
 	refuse(
 	    "cannot declare positional parameters", table,
 	    [&](duckdb_v2_table_function_handle function, duckdb_v2_operator_handle) { AddParam(function, "x", bigint); });

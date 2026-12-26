@@ -2257,6 +2257,26 @@ typedef struct {
 	DUCKDB_V2_ERROR(*duckdb_v2_table_function_bind_get_expected_column_type)
 	(duckdb_v2_table_function_bind_info_handle info, idx_t index, duckdb_v2_logical_type_handle *type,
 	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_table_function_projection_expression_accept)
+	(duckdb_v2_table_function_projection_expression_info_handle info, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_table_function_projection_expression_get_argument_type)
+	(duckdb_v2_table_function_projection_expression_info_handle info, duckdb_v2_logical_type_handle *type,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_table_function_projection_expression_get_bind_data)
+	(duckdb_v2_table_function_projection_expression_info_handle info, void **data, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_table_function_projection_expression_get_column_index)
+	(duckdb_v2_table_function_projection_expression_info_handle info, idx_t *index, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_table_function_projection_expression_get_function_name)
+	(duckdb_v2_table_function_projection_expression_info_handle info, const char **name, idx_t *name_length,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_table_function_projection_expression_get_result_type)
+	(duckdb_v2_table_function_projection_expression_info_handle info, duckdb_v2_logical_type_handle *type,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_table_function_projection_expression_get_user_data)
+	(duckdb_v2_table_function_projection_expression_info_handle info, void **data, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_table_function_set_projection_expression_callback)
+	(duckdb_v2_table_function_handle function, duckdb_v2_table_function_projection_expression_callback_fn callback,
+	 duckdb_v2_error_info_handle *err);
 } duckdb_ext_api_v2;
 
 //===--------------------------------------------------------------------===//
@@ -3253,6 +3273,22 @@ inline duckdb_ext_api_v2 CreateAPIv2(void) {
 	    duckdb_v2_table_function_bind_get_expected_column_name;
 	result.duckdb_v2_table_function_bind_get_expected_column_type =
 	    duckdb_v2_table_function_bind_get_expected_column_type;
+	result.duckdb_v2_table_function_projection_expression_accept =
+	    duckdb_v2_table_function_projection_expression_accept;
+	result.duckdb_v2_table_function_projection_expression_get_argument_type =
+	    duckdb_v2_table_function_projection_expression_get_argument_type;
+	result.duckdb_v2_table_function_projection_expression_get_bind_data =
+	    duckdb_v2_table_function_projection_expression_get_bind_data;
+	result.duckdb_v2_table_function_projection_expression_get_column_index =
+	    duckdb_v2_table_function_projection_expression_get_column_index;
+	result.duckdb_v2_table_function_projection_expression_get_function_name =
+	    duckdb_v2_table_function_projection_expression_get_function_name;
+	result.duckdb_v2_table_function_projection_expression_get_result_type =
+	    duckdb_v2_table_function_projection_expression_get_result_type;
+	result.duckdb_v2_table_function_projection_expression_get_user_data =
+	    duckdb_v2_table_function_projection_expression_get_user_data;
+	result.duckdb_v2_table_function_set_projection_expression_callback =
+	    duckdb_v2_table_function_set_projection_expression_callback;
 	return result;
 }
 

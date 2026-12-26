@@ -12,6 +12,9 @@
 #include "duckdb/parallel/interrupt.hpp"
 #include "duckdb/parallel/thread_context.hpp"
 #include "duckdb/parser/tableref/table_function_ref.hpp"
+#include "duckdb/planner/expression/bound_cast_expression.hpp"
+#include "duckdb/planner/expression/bound_function_expression.hpp"
+#include "duckdb/planner/operator/logical_get.hpp"
 #include "duckdb/storage/statistics/base_statistics.hpp"
 #include "duckdb/function/table_function_input.hpp"
 
@@ -126,6 +129,20 @@ void TableFunctionFileReader::BindFunction(ClientContext &context, const TableFu
 	names.clear();
 	types.clear();
 	bind_data = function.bind(context, bind_input, types, names);
+	if (bind_data && !options.pushed_expressions.empty()) {
+		// the scan was planned with these expressions in place of their columns: every bind of a file produces them
+		for (auto &pushed : options.pushed_expressions) {
+			auto &expression = pushed.expression->Cast<BoundFunctionExpression>();
+			TableFunctionFileProjectionExpressionInput input {*bind_data, expression, pushed.column_index};
+			if (pushed.column_index >= types.size() || !settings.file_projection_expression ||
+			    !settings.file_projection_expression(context, input)) {
+				throw InvalidInputException("Table function %s declined to produce %s for column %llu of file \"%s\", "
+				                            "which the scan was planned to read it as",
+				                            function.name, expression.ToString(), pushed.column_index, file.path);
+			}
+			types[pushed.column_index] = expression.GetReturnType();
+		}
+	}
 	// a function can describe what it bound in more detail than its names and types - e.g. with the field ids of its
 	// columns, and options that describe the file, which are exposed as the metadata of the reader of the file
 	optional<BindInfo> bind_info;
@@ -1009,6 +1026,9 @@ TableFunction TableFunctionMultiFileWrapper::CreateFunction(TableFunction single
 		// the metrics of the scan include those the wrapped function keeps per file
 		result.get_metrics = TableFunctionMultiFileGetMetrics;
 	}
+	if (settings.file_projection_expression) {
+		result.projection_expression_pushdown = ProjectionExpressionPushdown;
+	}
 	if (single_file_function.statistics && !single_file_function.statistics_extended) {
 		throw InternalException("Table function %s defines statistics, but a function wrapped in a multi file function "
 		                        "needs statistics_extended",
@@ -1028,6 +1048,86 @@ TableFunction TableFunctionMultiFileWrapper::CreateFunction(TableFunction single
 		    make_shared_ptr<TableFunctionMultiFileInfo>(std::move(single_file_function), std::move(settings));
 	}
 	return std::move(result);
+}
+
+bool TableFunctionMultiFileWrapper::ProjectionExpressionPushdown(ClientContext &context,
+                                                                 const TableFunctionProjectionExpressionInput &input) {
+	// only a function of the column alone, e.g. strlen(s): the function produces its result in place of the column
+	if (input.expr.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION || BoundCastExpression::IsCast(input.expr)) {
+		return false;
+	}
+	auto &expression = input.expr.Cast<BoundFunctionExpression>();
+	if (expression.GetChildren().size() != 1 ||
+	    expression.GetChildren()[0]->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
+		return false;
+	}
+	auto &bind_data = input.get.bind_data.write().Cast<MultiFileBindData>();
+	DynamicCastCheck<TableFunctionMultiFileWrapper>(bind_data.interface.get());
+	auto &wrapper = static_cast<const TableFunctionMultiFileWrapper &>(*bind_data.interface);
+	if (!wrapper.settings.file_projection_expression) {
+		return false;
+	}
+	// the files are mapped onto a custom or unified schema, not onto the columns of the scan
+	if (!bind_data.reader_bind.schema.empty() || bind_data.file_options.union_by_name) {
+		return false;
+	}
+	// a single file, whose columns are those of the scan: other files are only bound once the scan reads them
+	if (bind_data.file_list->GetExpandResult() != FileExpandResult::SINGLE_FILE ||
+	    bind_data.union_readers.size() != 1) {
+		return false;
+	}
+	const auto &column_id = input.get.GetColumnIds()[input.column_index];
+	if (column_id.IsPushdownExtract()) {
+		return false;
+	}
+	const idx_t idx = column_id.GetPrimaryIndex();
+	// generated columns (hive partitions, filename) do not come from the file
+	if (bind_data.IsGeneratedColumn(idx)) {
+		return false;
+	}
+	// a filter pushed into the scan needs the column itself
+	bool used_by_filter = false;
+	input.get.table_filters.VisitColumns(
+	    [&](ProjectionIndex column) { used_by_filter |= column == input.column_index; });
+	if (used_by_filter) {
+		return false;
+	}
+	auto &file = bind_data.union_readers[0]->Cast<TableFunctionUnionData>();
+	if (!file.bind_data || idx >= bind_data.types.size() || idx >= file.types.size() || idx >= file.names.size() ||
+	    !bind_data.MatchesPhysicalColumn(idx, Identifier(file.names[idx]), file.types[idx])) {
+		return false;
+	}
+	// the function is asked once: every bind data the file is read with has to be this one
+	auto &data = bind_data.bind_data->Cast<TableFunctionMultiFileData>();
+	optional_ptr<TableFunctionFileReader> reader;
+	if (bind_data.initial_reader) {
+		reader = bind_data.initial_reader->Cast<TableFunctionFileReader>();
+		if (reader->bind_data != file.bind_data) {
+			return false;
+		}
+	}
+	if (data.options.schema_bind_data && data.options.schema_bind_data != file.bind_data) {
+		return false;
+	}
+	TableFunctionFileProjectionExpressionInput file_input {*file.bind_data, expression, idx};
+	if (!wrapper.settings.file_projection_expression(context, file_input)) {
+		return false;
+	}
+	const auto &type = expression.GetReturnType();
+	bind_data.types[idx] = type;
+	bind_data.columns[idx].type = type;
+	file.types[idx] = type;
+	if (reader) {
+		reader->types[idx] = type;
+		if (idx < reader->columns.size()) {
+			reader->columns[idx].type = type;
+		}
+	}
+	if (idx < data.options.expected_types.size()) {
+		data.options.expected_types[idx] = type;
+	}
+	data.options.pushed_expressions.push_back({idx, shared_ptr<Expression>(expression.Copy())});
+	return true;
 }
 
 TableFunctionSet TableFunctionMultiFileWrapper::CreateFunctionSet(TableFunction single_file_function, Identifier name,

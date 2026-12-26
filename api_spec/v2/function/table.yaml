@@ -113,6 +113,12 @@ handles:
       it in a query plan, e.g. for `EXPLAIN`. The "to string" callback receives this handle and can use it to report the
       key-value pairs the plan shows for the scan.
 
+  table_function_projection_expression_info:
+    description: |
+      A borrowed opaque handle to the arguments supplied to a table function when the optimizer offers it a scalar
+      function of one of its columns. The "projection expression" callback receives this handle, and can use it to
+      inspect the function and the column it is applied to, and to accept producing its result in place of the column.
+
   multi_file_function:
     description: |
       An owned opaque handle to a multi-file table function being built. A multi-file function wraps an already
@@ -208,6 +214,20 @@ callbacks:
       info:
         type: table_function_to_string_info
         description: Borrowed opaque handle providing access to the information available to the callback.
+      err:
+        type: error_info
+        indirection: 1
+        description: Borrowed error info handle to use to report errors that occur during the callback.
+    return_type: void
+
+  table_function_projection_expression_callback:
+    parameters:
+      info:
+        type: table_function_projection_expression_info
+        description: Borrowed opaque handle providing access to the information available to the callback.
+      context:
+        type: context
+        description: Borrowed handle to the context of the query currently executing the callback.
       err:
         type: error_info
         indirection: 1
@@ -1222,6 +1242,210 @@ functions:
           `[[error_info_destroy]]`.
     return_type: ERROR
 
+
+  #---------------------------------------------------------------------------------------------------------------------
+  # Projection Expression Callback Functions
+  #---------------------------------------------------------------------------------------------------------------------
+  table_function_set_projection_expression_callback:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-21"]
+    description: |
+      Sets the optional projection expression callback of the table function.
+
+      The callback is invoked while the query is optimized, after the filter pushdown callback, when the query only uses
+      a column of the function as the single argument of one scalar function, e.g. `strlen(s)` in
+      `SELECT strlen(s) FROM f(...)`. When it accepts via `[[table_function_projection_expression_accept]]`, the scan
+      produces the result of that function in place of the column, as
+      `[[table_function_projection_expression_get_result_type]]`, and the engine no longer evaluates it: e.g. the
+      lengths of strings that a reader knows without decoding them. The callback records what it accepted in the bind
+      data, which the init and exec callbacks later receive. Not accepting declines, and the engine evaluates the
+      function as usual.
+
+      The engine only offers a function whose only argument is the column, and never a cast. It does not offer a column
+      that a filter of the scan reads, nor a virtual column. The statistics callback is no longer asked about an
+      accepted column, as its statistics describe the column as bound. Applies only to a function with projection
+      pushdown (see `[[table_function_set_projection_pushdown]]`).
+
+      A function wrapped in a multi-file function (see `[[multi_file_function_set_single_file_function]]`) is offered
+      the expression only for a scan of a single file whose columns are those of the scan, with the bind data of that
+      file. When the file is bound again for the same scan, e.g. when a prepared statement is executed once more, the
+      callback is asked again with the new bind data, and must accept again: the scan fails otherwise.
+    parameters:
+      function:
+        type: table_function
+        description: The function to set the projection expression callback of.
+      callback:
+        type: table_function_projection_expression_callback
+        description: The projection expression callback to set.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  table_function_projection_expression_get_user_data:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-21"]
+    description: |
+      Retrieves the user data set via `[[table_function_set_user_data]]`, or null if none was set.
+    parameters:
+      info:
+        type: table_function_projection_expression_info
+        description: The projection expression info handle.
+      data:
+        type: void
+        indirection: 2
+        kind: OUT
+        description: Receives the user data pointer.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  table_function_projection_expression_get_bind_data:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-21"]
+    description: |
+      Retrieves the bind data set via `[[function_bind_set_bind_data]]`, or null if none was set.
+
+      This is the same object the init and exec callbacks later receive, so an expression the callback accepts can be
+      recorded in it for the scan to produce.
+    parameters:
+      info:
+        type: table_function_projection_expression_info
+        description: The projection expression info handle.
+      data:
+        type: void
+        indirection: 2
+        kind: OUT
+        description: Receives the bind data pointer.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  table_function_projection_expression_get_function_name:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-21"]
+    description: |
+      Retrieves the name of the scalar function the query applies to the column, e.g. `strlen` or `octet_length`.
+
+      The name is borrowed and valid only for the duration of the callback.
+    parameters:
+      info:
+        type: table_function_projection_expression_info
+        description: The projection expression info handle.
+      name:
+        type: char
+        indirection: 2
+        const: true
+        kind: OUT_BORROW
+        description: Receives a borrowed pointer to the function name. Valid only for the duration of the callback.
+      name_length:
+        type: idx
+        indirection: 1
+        kind: OUT
+        description: Receives the length of `*name` in bytes. `*name` is not guaranteed to be null-terminated.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  table_function_projection_expression_get_column_index:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-21"]
+    description: |
+      Retrieves the index of the column the function is applied to, among the columns the bind callback declared.
+    parameters:
+      info:
+        type: table_function_projection_expression_info
+        description: The projection expression info handle.
+      index:
+        type: idx
+        indirection: 1
+        kind: OUT
+        description: Receives the index of the column.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  table_function_projection_expression_get_argument_type:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-21"]
+    description: |
+      Retrieves the type the scalar function takes its argument as, e.g. VARCHAR for `strlen` and BLOB for
+      `octet_length`. The column is converted to it when its type differs.
+
+      The returned type is owned by the caller and must be destroyed via `[[logical_type_destroy]]`.
+    parameters:
+      info:
+        type: table_function_projection_expression_info
+        description: The projection expression info handle.
+      type:
+        type: logical_type
+        indirection: 1
+        kind: OUT
+        description: Receives the argument type. Owned by the caller; destroy via `[[logical_type_destroy]]`.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  table_function_projection_expression_get_result_type:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-21"]
+    description: |
+      Retrieves the type of the result of the scalar function, e.g. BIGINT for `strlen`. An accepted column is produced
+      as this type.
+
+      The returned type is owned by the caller and must be destroyed via `[[logical_type_destroy]]`.
+    parameters:
+      info:
+        type: table_function_projection_expression_info
+        description: The projection expression info handle.
+      type:
+        type: logical_type
+        indirection: 1
+        kind: OUT
+        description: Receives the result type. Owned by the caller; destroy via `[[logical_type_destroy]]`.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  table_function_projection_expression_accept:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-21"]
+    description: |
+      Accepts the expression: the scan produces its result in place of the column.
+
+      The engine no longer evaluates the function, so the exec callback must write, for every row, what the function
+      returns for the value of the column, NULL included, as the result type (see
+      `[[table_function_projection_expression_get_result_type]]`).
+    parameters:
+      info:
+        type: table_function_projection_expression_info
+        description: The projection expression info handle.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
 
   #---------------------------------------------------------------------------------------------------------------------
   # Register

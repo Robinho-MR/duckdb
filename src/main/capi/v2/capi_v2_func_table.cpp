@@ -9,7 +9,9 @@
 #include "duckdb/common/multi_file/multi_file_data.hpp"
 #include "duckdb/common/multi_file/multi_file_reader.hpp"
 #include "duckdb/main/capi/capi_function_signature.hpp"
+#include "duckdb/planner/expression/bound_cast_expression.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
+#include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
 #include "duckdb/common/multi_file/table_function_multi_file.hpp"
@@ -43,6 +45,8 @@ public:
 	bool streaming_input = false;
 	//! Whether the filter pushdown callback accepted filters, which then live only in the bind data
 	bool accepted_filters = false;
+	//! The columns the scan produces the result of an expression for, rather than the column as bound
+	vector<idx_t> pushed_expression_columns;
 
 	auto Copy() const -> unique_ptr<FunctionData> override {
 		auto copy = make_uniq<CV2TableFunctionData>();
@@ -55,6 +59,7 @@ public:
 		copy->column_names = column_names;
 		copy->streaming_input = streaming_input;
 		copy->accepted_filters = accepted_filters;
+		copy->pushed_expression_columns = pushed_expression_columns;
 		return std::move(copy);
 	}
 	auto Equals(const FunctionData &other) const -> bool override {
@@ -129,6 +134,7 @@ public:
 	duckdb_v2_table_function_get_bind_info_callback_fn get_bind_info_cb = nullptr;
 	duckdb_v2_table_function_to_string_callback_fn to_string_cb = nullptr;
 	duckdb_v2_table_function_partitioning_callback_fn partitioning_cb = nullptr;
+	duckdb_v2_table_function_projection_expression_callback_fn projection_expression_cb = nullptr;
 	shared_ptr<CV2UserData> user_data = nullptr;
 	//! Whether the function can produce the file_row_number virtual column
 	bool file_row_number = false;
@@ -539,6 +545,11 @@ static auto CV2TableStats(ClientContext &context, TableFunctionGetStatisticsInpu
 	    column_index.GetPrimaryIndex() >= data.column_types.size()) {
 		return nullptr;
 	}
+	// nor a column the scan produces an expression for: the callback describes the column as bound
+	const auto &pushed = data.pushed_expression_columns;
+	if (std::find(pushed.begin(), pushed.end(), column_index.GetPrimaryIndex()) != pushed.end()) {
+		return nullptr;
+	}
 
 	auto result = BaseStatistics::CreateUnknown(data.column_types[column_index.GetPrimaryIndex()]);
 	CV2TableStatsInfo args(result);
@@ -634,6 +645,91 @@ static auto CV2TableFilterPushdown(ClientContext &context, LogicalGet &get,
 		get.bind_data.write().Cast<CV2TableFunctionData>().accepted_filters = true;
 	}
 	filters = std::move(remaining);
+}
+
+class CV2TableProjectionExpressionInfo {
+public:
+	void *in_user_data = nullptr;
+	void *in_bind_data = nullptr;
+	optional_ptr<const BoundFunctionExpression> in_expression;
+	idx_t in_column_index = 0;
+
+	bool out_accepted = false;
+};
+
+static auto Convert(duckdb_v2_table_function_projection_expression_info_handle info)
+    -> CV2TableProjectionExpressionInfo * {
+	return reinterpret_cast<CV2TableProjectionExpressionInfo *>(info);
+}
+static auto Convert(CV2TableProjectionExpressionInfo *info)
+    -> duckdb_v2_table_function_projection_expression_info_handle {
+	return reinterpret_cast<duckdb_v2_table_function_projection_expression_info_handle>(info);
+}
+
+//! Asks the projection expression callback whether the scan with this bind data produces the expression in place of
+//! the column, and retypes the column if so
+static auto CV2TableAskProjectionExpression(ClientContext &context, CV2TableFunctionData &data,
+                                            const BoundFunctionExpression &expression, idx_t column) -> bool {
+	const auto &info = *data.info;
+	if (!info.projection_expression_cb || column >= data.column_types.size()) {
+		return false;
+	}
+	CV2TableProjectionExpressionInfo args;
+	args.in_user_data = info.user_data ? info.user_data->GetData() : nullptr;
+	args.in_bind_data = data.handle ? data.handle->GetData() : nullptr;
+	args.in_expression = expression;
+	args.in_column_index = column;
+
+	CV2ErrorInfo err = {};
+	auto err_ptr = Convert(&err);
+	CV2CallbackContext callback_context(context);
+	info.projection_expression_cb(Convert(&args), Convert(&callback_context), &err_ptr);
+	if (err.HasError()) {
+		err.ThrowAsException();
+	}
+	if (!args.out_accepted) {
+		return false;
+	}
+	data.column_types[column] = expression.GetReturnType();
+	auto &pushed = data.pushed_expression_columns;
+	if (std::find(pushed.begin(), pushed.end(), column) == pushed.end()) {
+		pushed.push_back(column);
+	}
+	return true;
+}
+
+//! The projection_expression_pushdown of a scan of a function: a scalar function whose only argument is one of its
+//! columns
+static auto CV2TableProjectionExpressionPushdown(ClientContext &context,
+                                                 const TableFunctionProjectionExpressionInput &input) -> bool {
+	if (input.expr.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION || BoundCastExpression::IsCast(input.expr)) {
+		return false;
+	}
+	auto &expression = input.expr.Cast<BoundFunctionExpression>();
+	if (expression.GetChildren().size() != 1 ||
+	    expression.GetChildren()[0]->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
+		return false;
+	}
+	const auto &column_id = input.get.GetColumnIds()[input.column_index];
+	if (column_id.IsVirtualColumn() || column_id.IsPushdownExtract()) {
+		return false;
+	}
+	// a filter of the scan reads the column as bound
+	bool used_by_filter = false;
+	input.get.table_filters.VisitColumns(
+	    [&](ProjectionIndex column) { used_by_filter |= column == input.column_index; });
+	if (used_by_filter) {
+		return false;
+	}
+	auto &data = input.get.bind_data.write().Cast<CV2TableFunctionData>();
+	return CV2TableAskProjectionExpression(context, data, expression, column_id.GetPrimaryIndex());
+}
+
+//! The same for the bind data of a file of a multi-file scan, which the wrapper checked the expression for
+static auto CV2TableFileProjectionExpression(ClientContext &context, TableFunctionFileProjectionExpressionInput &input)
+    -> bool {
+	return CV2TableAskProjectionExpression(context, input.bind_data.Cast<CV2TableFunctionData>(), input.expression,
+	                                       input.column_index);
 }
 
 //! Runs at plan time and must be deterministic: the optimizer may call it for a plan shape it later discards.
@@ -794,6 +890,9 @@ private:
 			function.get_partition_info = CV2TableGetPartitionInfo;
 		}
 		function.projection_pushdown = info.scan.projection_pushdown;
+		if (info.projection_expression_cb && info.scan.projection_pushdown && !info.op) {
+			function.projection_expression_pushdown = CV2TableProjectionExpressionPushdown;
+		}
 		if (info.scan.ReadsFilters()) {
 			// The engine applies the filters to what the function produces, so they only need to reach the scan
 			function.filter_pushdown = true;
@@ -838,6 +937,7 @@ private:
 		reject(info.scan.filter_pushdown_cb, "a filter pushdown callback");
 		reject(info.source.partition_data_cb, "a partition data callback");
 		reject(info.partitioning_cb, "a partitioning callback");
+		reject(info.projection_expression_cb, "a projection expression callback");
 		reject(info.source.claim_batch_cb, "a claim batch callback");
 		reject(info.scan.projection_pushdown, "projection pushdown");
 		reject(info.file_row_number || info.scan.empty_column, "virtual columns");
@@ -954,8 +1054,13 @@ public:
 		auto single_file = SelectSingleFileFunction(std::move(single_file_overloads));
 		if (single_file.function == CV2DataSourceExec && single_file.function_info) {
 			// the multi-file scan claims the batches of a C API function that scans one batch at a time
-			if (single_file.function_info->Cast<CV2TableFunctionInfo>().source.claim_batch_cb) {
+			auto &single_file_info = single_file.function_info->Cast<CV2TableFunctionInfo>();
+			if (single_file_info.source.claim_batch_cb) {
 				settings.claim_batch = CV2DataSourceClaimBatch;
+			}
+			// the wrapper offers the expressions of a single file, with the bind data of the file
+			if (single_file.projection_expression_pushdown == CV2TableProjectionExpressionPushdown) {
+				settings.file_projection_expression = CV2TableFileProjectionExpression;
 			}
 		}
 		auto function = TableFunctionMultiFileWrapper::CreateFunctionSet(std::move(single_file), name, settings);
@@ -1126,6 +1231,70 @@ DUCKDB_V2_ERROR duckdb_v2_table_function_set_stats_callback(duckdb_v2_table_func
                                                             duckdb_v2_error_info_handle *err) {
 	DUCKDB_CHECK_ARG(function);
 	return WithErrorHandler(err, [&]() { Convert(function)->info.stats_cb = callback; });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_table_function_set_projection_expression_callback(
+    duckdb_v2_table_function_handle function, duckdb_v2_table_function_projection_expression_callback_fn callback,
+    duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(function);
+	return WithErrorHandler(err, [&]() { Convert(function)->info.projection_expression_cb = callback; });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_table_function_projection_expression_get_user_data(
+    duckdb_v2_table_function_projection_expression_info_handle info, void **data, duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(data);
+	return WithErrorHandler(err, [&]() { *data = Convert(info)->in_user_data; });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_table_function_projection_expression_get_bind_data(
+    duckdb_v2_table_function_projection_expression_info_handle info, void **data, duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(data);
+	return WithErrorHandler(err, [&]() { *data = Convert(info)->in_bind_data; });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_table_function_projection_expression_get_function_name(
+    duckdb_v2_table_function_projection_expression_info_handle info, const char **name, idx_t *name_length,
+    duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(name);
+	DUCKDB_CHECK_ARG(name_length);
+	return WithErrorHandler(
+	    err, [&]() { SetStringOut(name, name_length, Convert(info)->in_expression->Function().GetName()); });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_table_function_projection_expression_get_column_index(
+    duckdb_v2_table_function_projection_expression_info_handle info, idx_t *index, duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(index);
+	return WithErrorHandler(err, [&]() { *index = Convert(info)->in_column_index; });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_table_function_projection_expression_get_argument_type(
+    duckdb_v2_table_function_projection_expression_info_handle info, duckdb_v2_logical_type_handle *type,
+    duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(type);
+	*type = nullptr;
+	return WithErrorHandler(
+	    err, [&]() { *type = Convert(Convert(info)->in_expression->GetChildren()[0]->GetReturnType()); });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_table_function_projection_expression_get_result_type(
+    duckdb_v2_table_function_projection_expression_info_handle info, duckdb_v2_logical_type_handle *type,
+    duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(type);
+	*type = nullptr;
+	return WithErrorHandler(err, [&]() { *type = Convert(Convert(info)->in_expression->GetReturnType()); });
+}
+
+DUCKDB_V2_ERROR
+duckdb_v2_table_function_projection_expression_accept(duckdb_v2_table_function_projection_expression_info_handle info,
+                                                      duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	return WithErrorHandler(err, [&]() { Convert(info)->out_accepted = true; });
 }
 
 DUCKDB_V2_ERROR duckdb_v2_table_function_bind_add_result_column(duckdb_v2_table_function_bind_info_handle info,
