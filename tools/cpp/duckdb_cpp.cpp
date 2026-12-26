@@ -4821,6 +4821,13 @@ auto AggregateFunction::UpdateInput::GetArg(idx_t index) const -> Vector {
 	return detail::HandleFactory::Make<Vector>(vector);
 }
 
+auto AggregateFunction::UpdateInput::GetFactory() const -> Factory {
+	duckdb_v2_factory_handle factory = nullptr;
+	CheckedAPICall(duckdb_v2_aggregate_function_update_get_factory,
+	               static_cast<duckdb_v2_aggregate_function_update_info_handle>(args), &factory);
+	return detail::HandleFactory::Make<Factory>(factory);
+}
+
 auto AggregateFunction::UpdateInput::GetStates() const -> void ** {
 	void **states = nullptr;
 	CheckedAPICall(duckdb_v2_aggregate_function_update_get_states,
@@ -4855,6 +4862,13 @@ auto AggregateFunction::CombineInput::GetSources() const -> void ** {
 	CheckedAPICall(duckdb_v2_aggregate_function_combine_get_sources,
 	               static_cast<duckdb_v2_aggregate_function_combine_info_handle>(args), &states);
 	return states;
+}
+
+auto AggregateFunction::CombineInput::GetFactory() const -> Factory {
+	duckdb_v2_factory_handle factory = nullptr;
+	CheckedAPICall(duckdb_v2_aggregate_function_combine_get_factory,
+	               static_cast<duckdb_v2_aggregate_function_combine_info_handle>(args), &factory);
+	return detail::HandleFactory::Make<Factory>(factory);
 }
 
 auto AggregateFunction::CombineInput::GetTargets() const -> void ** {
@@ -4905,6 +4919,13 @@ auto AggregateFunction::FinalizeInput::GetResultOffset() const -> idx_t {
 	CheckedAPICall(duckdb_v2_aggregate_function_finalize_get_result_offset,
 	               static_cast<duckdb_v2_aggregate_function_finalize_info_handle>(args), &offset);
 	return offset;
+}
+
+auto AggregateFunction::FinalizeInput::GetFactory() const -> Factory {
+	duckdb_v2_factory_handle factory = nullptr;
+	CheckedAPICall(duckdb_v2_aggregate_function_finalize_get_factory,
+	               static_cast<duckdb_v2_aggregate_function_finalize_info_handle>(args), &factory);
+	return detail::HandleFactory::Make<Factory>(factory);
 }
 
 void *AggregateFunction::DestroyInput::GetBindDataInternal() const {

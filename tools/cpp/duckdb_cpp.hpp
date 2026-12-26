@@ -4847,6 +4847,11 @@ public:
 		/// state i. Different rows may point to the same state.
 		auto GetStates() const -> void **;
 
+		/// The factory of the function's database, to create values and casts, e.g. to encode a value a state keeps
+		/// exactly. It knows the built-in types and casts and those registered on the database, not its catalog; the
+		/// same for every call of the function. Borrowed, valid only for the callback duration. Unstable API.
+		auto GetFactory() const -> Factory;
+
 	private:
 		explicit UpdateInput(void *args) : args(args) {
 		}
@@ -4886,6 +4891,9 @@ public:
 
 		/// The target states, one pointer per pair. Source i must be combined into target i.
 		auto GetTargets() const -> void **;
+
+		/// The factory of the function's database; see `UpdateInput::GetFactory`. Unstable API.
+		auto GetFactory() const -> Factory;
 
 	private:
 		explicit CombineInput(void *args) : args(args) {
@@ -4929,6 +4937,10 @@ public:
 		/// The offset in the result vector at which to start writing: state i must be finalized into result row
 		/// `GetResultOffset() + i`.
 		auto GetResultOffset() const -> idx_t;
+
+		/// The factory of the function's database, see `UpdateInput::GetFactory`, e.g. to build the nested or VARIANT
+		/// values a state keeps encoded. Unstable API.
+		auto GetFactory() const -> Factory;
 
 	private:
 		explicit FinalizeInput(void *args) : args(args) {

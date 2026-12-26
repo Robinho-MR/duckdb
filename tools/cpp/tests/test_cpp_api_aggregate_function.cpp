@@ -302,6 +302,64 @@ TEST_CASE("Stable C++API: aggregate function registers and executes", "[cpp_api]
 	REQUIRE(destroy_runs >= 1);
 }
 
+namespace {
+
+// How many update and combine calls created a value through their factory.
+idx_t factory_value_calls = 0;
+
+// SumUpdate, after creating a value through the update callback's factory.
+void SumUpdateThroughFactory(AggregateFunction::UpdateInput &input) {
+	auto factory = input.GetFactory();
+	factory_value_calls += Value::Create(factory, int64_t(1)).Get<int64_t>();
+	SumUpdate(input);
+}
+
+// SumCombine, after creating a value through the combine callback's factory.
+void SumCombineThroughFactory(AggregateFunction::CombineInput &input) {
+	auto factory = input.GetFactory();
+	factory_value_calls += Value::Create(factory, int64_t(1)).Get<int64_t>();
+	SumCombine(input);
+}
+
+// Finalizes the sum as a VARIANT built through the finalize callback's factory.
+void SumAsVariantFinalize(AggregateFunction::FinalizeInput &input) {
+	auto factory = input.GetFactory();
+	const auto variant = factory.ParseType("VARIANT");
+	auto result = input.GetResult();
+	auto **states = input.GetStates();
+	for (idx_t i = 0; i < input.GetStateCount(); i++) {
+		const auto sum = *static_cast<const int64_t *>(states[i]);
+		result.SetValue(input.GetResultOffset() + i, Value::Create(factory, sum).Cast(factory, variant));
+	}
+}
+
+} // namespace
+
+TEST_CASE("Stable C++API: aggregate callbacks create values through the function's factory", "[cpp_api]") {
+	factory_value_calls = 0;
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	auto &factory = conn.GetFactory();
+	auto function = AggregateFunction::Create(factory);
+	function.SetName("cpp_variant_sum")
+	    .SetSizeCallback(SumSize)
+	    .SetInitCallback(SumInit)
+	    .SetUpdateCallback(SumUpdateThroughFactory)
+	    .SetCombineCallback(SumCombineThroughFactory)
+	    .SetFinalizeCallback(SumAsVariantFinalize);
+	auto sig = function.GetSignature();
+	sig.AddParameter("a", factory.ParseType("INTEGER"));
+	sig.SetReturnType(factory.ParseType("VARIANT"));
+	conn.Register(function);
+
+	REQUIRE(CollectBigInts(conn.Execute("SELECT cpp_variant_sum(r::INTEGER)::BIGINT FROM range(5000) t(r)")) ==
+	        std::vector<int64_t> {5000LL * 4999 / 2});
+	REQUIRE(CollectBigInts(conn.Execute("SELECT count(*) FROM (SELECT cpp_variant_sum(r::INTEGER) v FROM range(5000) "
+	                                    "t(r) GROUP BY r % 7) WHERE variant_typeof(v) = 'INT64'")) ==
+	        std::vector<int64_t> {7});
+	REQUIRE(factory_value_calls > 0);
+}
+
 TEST_CASE("Stable C++API: aggregate function data flows user->bind->callbacks", "[cpp_api]") {
 	auto db = Instance(":memory:");
 	auto conn = db.Connect();

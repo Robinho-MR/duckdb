@@ -89,6 +89,7 @@ public:
 	const BoundAggregateFunction *function = nullptr;
 	idx_t row_count = 0;
 	void **states = nullptr;
+	optional_ptr<CV2Factory> factory;
 };
 
 static auto Convert(duckdb_v2_aggregate_function_update_info_handle info) -> CV2AggregateUpdateInfo * {
@@ -106,6 +107,7 @@ public:
 	void **sources = nullptr;
 	void **targets = nullptr;
 	idx_t state_count = 0;
+	optional_ptr<CV2Factory> factory;
 };
 
 static auto Convert(duckdb_v2_aggregate_function_combine_info_handle info) -> CV2AggregateCombineInfo * {
@@ -124,6 +126,7 @@ public:
 	idx_t state_count = 0;
 	Vector *result = nullptr;
 	idx_t result_offset = 0;
+	optional_ptr<CV2Factory> factory;
 };
 
 static auto Convert(duckdb_v2_aggregate_function_finalize_info_handle info) -> CV2AggregateFinalizeInfo * {
@@ -171,6 +174,26 @@ static auto Convert(CV2AggregateStatsInfo *info) -> duckdb_v2_aggregate_function
 	return reinterpret_cast<duckdb_v2_aggregate_function_stats_info_handle>(info);
 }
 
+//! The factory of a database: built-in types and casts and the casts registered on it, no catalog.
+class CV2DatabaseFactory final : public CV2Factory {
+public:
+	explicit CV2DatabaseFactory(DatabaseInstance &db) : db(db) {
+	}
+
+	DatabaseInstance &GetDatabase() override {
+		return db;
+	}
+	optional_ptr<ClientContext> TryGetClientContext() override {
+		return nullptr;
+	}
+	void WithTransaction(const std::function<void(ClientContext &)> &fn) override {
+		throw InvalidInputException("this requires a catalog: the factory of an aggregate callback has none");
+	}
+
+private:
+	DatabaseInstance &db;
+};
+
 class CV2AggregateFunctionInfo : public AggregateFunctionInfo {
 public:
 	duckdb_v2_aggregate_function_bind_callback_fn bind_cb = nullptr;
@@ -182,6 +205,8 @@ public:
 	duckdb_v2_aggregate_function_destroy_callback_fn destroy_cb = nullptr;
 	duckdb_v2_aggregate_function_stats_callback_fn stats_cb = nullptr;
 	shared_ptr<CV2UserData> user_data = nullptr;
+	//! The factory of the database the function is registered on, handed to the update, combine and finalize callbacks
+	shared_ptr<CV2Factory> factory;
 };
 
 static auto GetUserBindData(const FunctionData *bind_data) -> void * {
@@ -276,6 +301,7 @@ static auto CV2AggregateUpdate(Vector inputs[], AggregateInputData &aggr_input_d
 	args.function = &aggr_input_data.function;
 	args.row_count = count;
 	args.states = FlatVector::GetDataMutableUnsafe<void *>(states);
+	args.factory = info.factory.get();
 
 	CV2ErrorInfo err = {};
 	auto err_ptr = Convert(&err);
@@ -298,6 +324,7 @@ static auto CV2AggregateCombine(Vector &state, Vector &combined, AggregateInputD
 	args.sources = FlatVector::GetDataMutableUnsafe<void *>(state);
 	args.targets = FlatVector::GetDataMutableUnsafe<void *>(combined);
 	args.state_count = count;
+	args.factory = info.factory.get();
 
 	CV2ErrorInfo err = {};
 	auto err_ptr = Convert(&err);
@@ -321,6 +348,7 @@ static auto CV2AggregateFinalize(Vector &state, AggregateFinalizeInputData &fina
 	args.state_count = count;
 	args.result = &result;
 	args.result_offset = offset;
+	args.factory = info.factory.get();
 
 	CV2ErrorInfo err = {};
 	auto err_ptr = Convert(&err);
@@ -439,6 +467,7 @@ public:
 		if (info.stats_cb) {
 			function.SetStatisticsCallback(CV2AggregateStats);
 		}
+		info.factory = make_shared_ptr<CV2DatabaseFactory>(target);
 		function.SetExtraFunctionInfo<CV2AggregateFunctionInfo>(std::move(info));
 
 		return function;
@@ -731,6 +760,16 @@ DUCKDB_V2_ERROR duckdb_v2_aggregate_function_update_get_states(duckdb_v2_aggrega
 }
 
 DUCKDB_V2_ERROR
+duckdb_v2_aggregate_function_update_get_factory(duckdb_v2_aggregate_function_update_info_handle info,
+                                                duckdb_v2_factory_handle *out_factory,
+                                                duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(out_factory);
+	*out_factory = nullptr;
+	return WithErrorHandler(err, [&]() { *out_factory = Convert(Convert(info)->factory.get()); });
+}
+
+DUCKDB_V2_ERROR
 duckdb_v2_aggregate_function_combine_get_user_data(duckdb_v2_aggregate_function_combine_info_handle info, void **data,
                                                    duckdb_v2_error_info_handle *err) {
 	DUCKDB_CHECK_ARG(info);
@@ -766,6 +805,16 @@ DUCKDB_V2_ERROR duckdb_v2_aggregate_function_combine_get_targets(duckdb_v2_aggre
 	DUCKDB_CHECK_ARG(info);
 	DUCKDB_CHECK_ARG(states);
 	return WithErrorHandler(err, [&]() { *states = Convert(info)->targets; });
+}
+
+DUCKDB_V2_ERROR
+duckdb_v2_aggregate_function_combine_get_factory(duckdb_v2_aggregate_function_combine_info_handle info,
+                                                 duckdb_v2_factory_handle *out_factory,
+                                                 duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(out_factory);
+	*out_factory = nullptr;
+	return WithErrorHandler(err, [&]() { *out_factory = Convert(Convert(info)->factory.get()); });
 }
 
 DUCKDB_V2_ERROR
@@ -814,6 +863,16 @@ duckdb_v2_aggregate_function_finalize_get_result_offset(duckdb_v2_aggregate_func
 	DUCKDB_CHECK_ARG(info);
 	DUCKDB_CHECK_ARG(offset);
 	return WithErrorHandler(err, [&]() { *offset = Convert(info)->result_offset; });
+}
+
+DUCKDB_V2_ERROR
+duckdb_v2_aggregate_function_finalize_get_factory(duckdb_v2_aggregate_function_finalize_info_handle info,
+                                                  duckdb_v2_factory_handle *out_factory,
+                                                  duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(out_factory);
+	*out_factory = nullptr;
+	return WithErrorHandler(err, [&]() { *out_factory = Convert(Convert(info)->factory.get()); });
 }
 
 DUCKDB_V2_ERROR
