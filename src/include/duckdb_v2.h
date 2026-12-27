@@ -23684,6 +23684,31 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_table_function_filter_pushdown_get_column
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 /*!
+ * Sets the estimated number of rows the scan will produce, in place of the estimate the bind set via
+ * `duckdb_v2_table_function_bind_set_cardinality()`.
+ *
+ * The estimate is a hint for the optimizer, not a limit: producing a different number of rows is not an error. A
+ * function that lists the files of a reader (see `duckdb_v2_table_function_set_file_reader()`) sets the estimate of the
+ * scan whose files the pushdown narrowed down. Without a call, the scan keeps the estimate the bind set. When the
+ * predicates are offered again as a scan starts, the estimate has no effect.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The filter pushdown info handle.
+ * @param cardinality The estimated number of rows.
+ * @param is_exact Whether the estimate is exact, which also makes it an upper bound on the row count.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_table_function_filter_pushdown_set_cardinality(
+    duckdb_v2_table_function_filter_pushdown_info_handle info, idx_t cardinality, bool is_exact,
+    duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
  * Retrieves the user data set via `duckdb_v2_table_function_set_user_data()`.
  *
  * history:

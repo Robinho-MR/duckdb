@@ -6133,6 +6133,11 @@ public:
 		/// order) it refers to, or to the index of a virtual column (see `IsVirtualColumn`).
 		/// @throws InvalidInputException When the index is out of bounds.
 		auto GetColumnIndex(idx_t index) const -> idx_t;
+		/// Hints how many rows the scan will produce, in place of `BindInput::SetCardinality`: e.g. for the scan
+		/// whose files the callback narrowed down. Has no effect when the predicates are offered as a scan starts.
+		/// @param cardinality The estimated row count.
+		/// @param is_exact Whether the estimate is exact, which also makes it an upper bound.
+		auto SetCardinality(idx_t cardinality, bool is_exact) -> void;
 
 		/// The query's context. Borrowed, valid only for the callback duration.
 		auto GetContext() -> Context &;
