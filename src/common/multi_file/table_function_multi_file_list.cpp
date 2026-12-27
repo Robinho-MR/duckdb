@@ -114,7 +114,11 @@ unique_ptr<MultiFileList>
 TableFunctionMultiFileList::ComplexFilterPushdown(ClientContext &context_p, const MultiFileOptions &options,
                                                   MultiFilePushdownInfo &info,
                                                   vector<unique_ptr<Expression>> &filters) const {
-	if (!function.pushdown_complex_filter || !info.get || filters.empty()) {
+	if (filters.empty()) {
+		// nothing to prune by: checking the files would expand the list just to plan the scan
+		return nullptr;
+	}
+	if (!function.pushdown_complex_filter || !info.get) {
 		return LazyMultiFileList::ComplexFilterPushdown(context_p, options, info, filters);
 	}
 	function.pushdown_complex_filter(context_p, *info.get, bind_data.get(), filters);

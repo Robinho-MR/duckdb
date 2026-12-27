@@ -846,4 +846,50 @@ TEST_CASE("V2 file reader: column defaults by field id", "[capi_v2][file_reader]
 	REQUIRE(FileListQueryI64(conn, "SELECT part::BIGINT FROM list_files() WHERE i = 1") == 7);
 }
 
+TEST_CASE("V2 file reader: the cardinality of the bind applies to a scan without files", "[capi_v2][file_reader]") {
+	FileListFixture fixture;
+	auto &conn = fixture.fx.conn;
+	auto path = duckdb::TestCreatePath("v2_file_reader_no_files.parquet");
+	REQUIRE(RunSql(conn, "COPY (SELECT 1::BIGINT AS i) TO '" + path + "' (FORMAT parquet)") == DUCKDB_V2_ERROR_NONE);
+	for (auto &file : file_list_probe.files) {
+		duckdb_v2_value_destroy(&file);
+	}
+	for (auto &option : file_list_probe.options) {
+		duckdb_v2_value_destroy(&option.second);
+	}
+	file_list_probe.files = {MakeFileWithDefault(fixture.fx.factory, path, 5)};
+	file_list_probe.parts = {1};
+	file_list_probe.options.clear();
+	file_list_probe.options.emplace_back(
+	    "schema", QueryValue(conn, "SELECT MAP {1: {name: 'i', type: 'BIGINT', default_value: NULL::VARCHAR}}"));
+	file_list_probe.options.emplace_back("allow_empty", MakeBoolValue(fixture.fx.factory, true));
+	duckdb_v2_logical_type_destroy(&fixture.file_type);
+	REQUIRE(duckdb_v2_value_get_logical_type(file_list_probe.files[0], &fixture.file_type, nullptr) ==
+	        DUCKDB_V2_ERROR_NONE);
+	std::string message;
+	auto rc = fixture.Register(fixture.function, "read_parquet", message);
+	INFO(message);
+	REQUIRE(rc == DUCKDB_V2_ERROR_NONE);
+	// with an estimate of its own and no filter, planning the scan does not run the data source
+	file_list_probe.set_cardinality = true;
+	file_list_probe.files_of_last_scan = 999;
+	REQUIRE_THAT(FileListExplain(conn, "SELECT * FROM list_files()"), Catch::Contains("~4,242 rows"));
+	REQUIRE(file_list_probe.files_of_last_scan == 999);
+	file_list_probe.set_cardinality = false;
+	for (auto &file : file_list_probe.files) {
+		duckdb_v2_value_destroy(&file);
+	}
+	file_list_probe.files.clear();
+	file_list_probe.parts.clear();
+
+	// the data source produces no file: the estimate of the bind is not replaced by an exact zero
+	file_list_probe.set_cardinality = true;
+	REQUIRE_THAT(FileListExplain(conn, "SELECT * FROM list_files()"), Catch::Contains("~4,242 rows"));
+	REQUIRE(FileListQueryI64(conn, "SELECT count(*) FROM list_files()") == 0);
+	// without one, a scan of no files is still known to be empty
+	file_list_probe.set_cardinality = false;
+	REQUIRE_THAT(FileListExplain(conn, "SELECT * FROM list_files()"), !Catch::Contains("~4,242 rows"));
+	REQUIRE(FileListQueryI64(conn, "SELECT count(*) FROM list_files()") == 0);
+}
+
 } // namespace test_capi_v2
