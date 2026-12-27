@@ -1459,12 +1459,13 @@ public:
 
 	static unique_ptr<NodeStatistics> MultiFileCardinality(ClientContext &context, const FunctionData *bind_data) {
 		auto &data = bind_data->Cast<MultiFileBindData>();
-		if (IsEmptyResult(data)) {
-			return make_uniq<NodeStatistics>(idx_t(0), idx_t(0));
-		}
+		// a list with its own estimate answers before an empty check, which would expand a lazy list
 		auto file_list_cardinality_estimate = data.file_list->GetCardinality(context);
 		if (file_list_cardinality_estimate) {
 			return file_list_cardinality_estimate;
+		}
+		if (IsEmptyResult(data)) {
+			return make_uniq<NodeStatistics>(idx_t(0), idx_t(0));
 		}
 		// the files give the number of rows they hold in their open options
 		auto row_count_cardinality = MultiFileFileValues::TryGetRowCountCardinality(*data.file_list, 500);
