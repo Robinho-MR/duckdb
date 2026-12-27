@@ -77,6 +77,11 @@ void TableFunctionQueryFilter::ReadFilterQuery(ClientContext &context, const str
 	// resolve names as the caller does (USE, SET schema, SET search_path), unqualified entries included
 	auto &caller_paths = ClientData::Get(context).catalog_search_path->GetSetPaths();
 	ClientData::Get(inner).catalog_search_path = make_uniq<CatalogSearchPath>(inner, caller_paths);
+	// evaluate as the caller does: with its session settings and variables
+	auto &caller_config = ClientConfig::GetConfig(context);
+	auto &inner_config = ClientConfig::GetConfig(inner);
+	inner_config.user_settings = caller_config.user_settings;
+	inner_config.user_variables = caller_config.user_variables;
 	ErrorData error;
 	try {
 		auto statements = connection.ExtractStatements(query);
