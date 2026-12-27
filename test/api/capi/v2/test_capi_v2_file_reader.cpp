@@ -870,6 +870,12 @@ TEST_CASE("V2 file reader: the cardinality of the bind applies to a scan without
 	auto rc = fixture.Register(fixture.function, "read_parquet", message);
 	INFO(message);
 	REQUIRE(rc == DUCKDB_V2_ERROR_NONE);
+	// with an estimate of its own and no filter, planning the scan does not run the data source
+	file_list_probe.set_cardinality = true;
+	file_list_probe.files_of_last_scan = 999;
+	REQUIRE_THAT(FileListExplain(conn, "SELECT * FROM list_files()"), Catch::Contains("~4,242 rows"));
+	REQUIRE(file_list_probe.files_of_last_scan == 999);
+	file_list_probe.set_cardinality = false;
 	for (auto &file : file_list_probe.files) {
 		duckdb_v2_value_destroy(&file);
 	}
