@@ -118,6 +118,10 @@ public:
 	vector<column_t> in_column_ids;
 
 	vector<bool> out_handled;
+	//! The estimate set via table_function_filter_pushdown_set_cardinality, in place of the one the bind set
+	idx_t out_cardinality = 0;
+	bool out_cardinality_is_exact = false;
+	bool out_cardinality_set = false;
 };
 
 inline auto Convert(duckdb_v2_table_function_filter_pushdown_info_handle info) -> CV2TableFilterPushdownInfo * {

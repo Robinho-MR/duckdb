@@ -101,6 +101,8 @@ void FileListSchemaBind(TableFunction::BindInput &input) {
 struct PruneLog {
 	idx_t pushdowns = 0;
 	idx_t exec_calls_before_pushdown = 0;
+	//! The estimate the pushdown sets, or 0 to keep the one of the bind
+	idx_t pushdown_estimate = 0;
 };
 
 //! cpp_list_pruned(): the files of the user data, read with a schema; a filter i = '<n>' keeps the n-th file only
@@ -140,6 +142,9 @@ void PrunePushdown(TableFunction::FilterPushdownInput &input) {
 			kept.push_back(bind.files[n - 1]);
 		}
 		bind.files = kept;
+	}
+	if (bind.log->pushdown_estimate != 0) {
+		input.SetCardinality(bind.log->pushdown_estimate, false);
 	}
 }
 
@@ -206,6 +211,25 @@ std::string ScanningFiles(Connection &conn, const std::string &sql) {
 		end++;
 	}
 	return plan.substr(pos, end - pos);
+}
+
+//! The estimate EXPLAIN shows as "~<n> row(s)" for the lowest operator of a query
+idx_t ScanEstimate(Connection &conn, const std::string &sql) {
+	auto plan = Explain(conn, sql);
+	INFO(plan);
+	auto start = plan.rfind('~');
+	REQUIRE(start != std::string::npos);
+	idx_t estimate = 0;
+	idx_t digits = 0;
+	for (auto i = start + 1; i < plan.size() && (std::isdigit(static_cast<unsigned char>(plan[i])) || plan[i] == ',');
+	     i++) {
+		if (plan[i] != ',') {
+			estimate = estimate * 10 + static_cast<idx_t>(plan[i] - '0');
+			digits++;
+		}
+	}
+	REQUIRE(digits > 0);
+	return estimate;
 }
 
 //! The files of a scan that a filter on i = <constant> narrows down, and the statistics of each file
@@ -654,6 +678,14 @@ TEST_CASE("Stable C++API: a list function with a schema narrows its files to the
 	REQUIRE(QueryBigint(conn, "SELECT count(DISTINCT filename) FROM cpp_list_pruned()") == 2);
 	// a filter that leaves no file
 	REQUIRE(QueryBigint(conn, "SELECT count(*) FROM cpp_list_pruned() WHERE i = '3'") == 0);
+
+	// the pushdown replaces the estimate of the scan whose files it narrowed down
+	auto reader_estimate = ScanEstimate(conn, "SELECT * FROM cpp_list_pruned() WHERE i = '1'");
+	INFO("reader estimate " << reader_estimate);
+	REQUIRE(reader_estimate < 100000);
+	log->pushdown_estimate = 5000000;
+	REQUIRE(ScanEstimate(conn, "SELECT * FROM cpp_list_pruned() WHERE i = '1'") >= 100000);
+	REQUIRE(QueryBigint(conn, "SELECT count(*) FROM cpp_list_pruned() WHERE i = '1'") == 1);
 }
 
 TEST_CASE("Stable C++API: a virtual catalog table in reader mode declares its other virtual columns to the reader",

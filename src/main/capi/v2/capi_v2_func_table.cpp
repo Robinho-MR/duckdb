@@ -36,10 +36,12 @@ class CV2TableFunctionData final : public CV2DataSourceBindData {
 public:
 	optional_ptr<const CV2TableFunctionInfo> info;
 
-	// The static estimate a bind callback may set via table_function_bind_set_cardinality.
-	idx_t cardinality = 0;
-	bool cardinality_is_exact = false;
-	bool cardinality_set = false;
+	// The estimate a bind callback may set via table_function_bind_set_cardinality. The filter pushdown of a function
+	// that lists the files of a reader replaces it on the bind data of the file list, which it receives as const and
+	// which the list copies right after
+	mutable idx_t cardinality = 0;
+	mutable bool cardinality_is_exact = false;
+	mutable bool cardinality_set = false;
 
 	vector<Identifier> column_names;
 
@@ -748,6 +750,12 @@ static auto CV2TableFilterPushdown(ClientContext &context, LogicalGet &get,
 		err.ThrowAsException();
 	}
 
+	if (args.out_cardinality_set) {
+		auto &target = lists_files ? bind_data : get.bind_data.write().Cast<CV2TableFunctionData>();
+		target.cardinality = args.out_cardinality;
+		target.cardinality_is_exact = args.out_cardinality_is_exact;
+		target.cardinality_set = true;
+	}
 	if (lists_files) {
 		// the files the callback leaves may still hold rows a filter rejects: the reader applies every filter
 		return;
@@ -2147,6 +2155,19 @@ duckdb_v2_table_function_filter_pushdown_get_column_index(duckdb_v2_table_functi
 			    "Index out of bounds in duckdb_v2_table_function_filter_pushdown_get_column_index");
 		}
 		*column_index = columns[index];
+	});
+}
+
+DUCKDB_V2_ERROR
+duckdb_v2_table_function_filter_pushdown_set_cardinality(duckdb_v2_table_function_filter_pushdown_info_handle info,
+                                                         idx_t cardinality, bool is_exact,
+                                                         duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	return WithErrorHandler(err, [&]() {
+		auto &args = *Convert(info);
+		args.out_cardinality = cardinality;
+		args.out_cardinality_is_exact = is_exact;
+		args.out_cardinality_set = true;
 	});
 }
 

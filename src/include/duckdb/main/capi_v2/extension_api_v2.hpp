@@ -2929,6 +2929,9 @@ typedef struct {
 	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_view_create_get_column_type)
 	(duckdb_v2_vcatalog_view_create_info_handle info, idx_t index, duckdb_v2_logical_type_handle *type,
 	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_table_function_filter_pushdown_set_cardinality)
+	(duckdb_v2_table_function_filter_pushdown_info_handle info, idx_t cardinality, bool is_exact,
+	 duckdb_v2_error_info_handle *err);
 } duckdb_ext_api_v2;
 
 //===--------------------------------------------------------------------===//
@@ -4228,6 +4231,8 @@ inline duckdb_ext_api_v2 CreateAPIv2(void) {
 	result.duckdb_v2_vcatalog_view_create_get_column_count = duckdb_v2_vcatalog_view_create_get_column_count;
 	result.duckdb_v2_vcatalog_view_create_get_column_name = duckdb_v2_vcatalog_view_create_get_column_name;
 	result.duckdb_v2_vcatalog_view_create_get_column_type = duckdb_v2_vcatalog_view_create_get_column_type;
+	result.duckdb_v2_table_function_filter_pushdown_set_cardinality =
+	    duckdb_v2_table_function_filter_pushdown_set_cardinality;
 	return result;
 }
 

@@ -1025,6 +1025,34 @@ functions:
           `[[error_info_destroy]]`.
     return_type: ERROR
 
+  table_function_filter_pushdown_set_cardinality:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-27"]
+    description: |
+      Sets the estimated number of rows the scan will produce, in place of the estimate the bind set via
+      `[[table_function_bind_set_cardinality]]`.
+
+      The estimate is a hint for the optimizer, not a limit: producing a different number of rows is not an error. A
+      function that lists the files of a reader (see `[[table_function_set_file_reader]]`) sets the estimate of the scan
+      whose files the pushdown narrowed down. Without a call, the scan keeps the estimate the bind set. When the
+      predicates are offered again as a scan starts, the estimate has no effect.
+    parameters:
+      info:
+        type: table_function_filter_pushdown_info
+        description: The filter pushdown info handle.
+      cardinality:
+        type: idx
+        description: The estimated number of rows.
+      is_exact:
+        type: bool
+        description: Whether the estimate is exact, which also makes it an upper bound on the row count.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
   #---------------------------------------------------------------------------------------------------------------------
   # Partitioning Callback Functions
   #---------------------------------------------------------------------------------------------------------------------

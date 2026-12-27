@@ -6395,6 +6395,11 @@ auto TableFunction::FilterPushdownInput::GetColumnIndex(idx_t index) const -> id
 	return column_index;
 }
 
+auto TableFunction::FilterPushdownInput::SetCardinality(idx_t cardinality, bool is_exact) -> void {
+	CheckedAPICall(duckdb_v2_table_function_filter_pushdown_set_cardinality,
+	               static_cast<duckdb_v2_table_function_filter_pushdown_info_handle>(args), cardinality, is_exact);
+}
+
 auto TableFunction::FilterPushdownInput::GetContext() -> Context & {
 	return context;
 }

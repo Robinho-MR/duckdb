@@ -33,6 +33,8 @@ struct FileListProbe {
 	bool accept_filters = false;
 	//! Whether the filter pushdown callback narrows the files down to the part a `part = <constant>` filter names
 	bool prune_by_part = false;
+	//! The estimate the filter pushdown callback sets when it accepts the filters, or 0 to keep the one of the bind
+	idx_t pushdown_cardinality = 0;
 	//! Whether the bind callback turns late materialization on (1) or off (0), or leaves it to the reader (-1)
 	int late_materialization = -1;
 
@@ -217,6 +219,10 @@ void FileListPushdownCb(duckdb_v2_table_function_filter_pushdown_info_handle inf
 			return;
 		}
 	}
+	if (file_list_probe.pushdown_cardinality != 0) {
+		duckdb_v2_table_function_filter_pushdown_set_cardinality(info, file_list_probe.pushdown_cardinality, false,
+		                                                         err);
+	}
 }
 
 std::string FileListErrorText(duckdb_v2_error_info_handle &err) {
@@ -292,6 +298,23 @@ std::string FileListExplain(duckdb_v2_connection_handle conn, const std::string 
 	}
 	duckdb_v2_result_destroy(&result);
 	return plan;
+}
+
+//! The estimate EXPLAIN shows as "~<n> rows" for the lowest operator of a query
+idx_t FileListScanEstimate(duckdb_v2_connection_handle conn, const std::string &sql) {
+	auto plan = FileListExplain(conn, sql);
+	auto pos = plan.rfind(" rows");
+	auto start = pos == std::string::npos ? pos : plan.rfind('~', pos);
+	INFO(plan);
+	REQUIRE(start != std::string::npos);
+	idx_t estimate = 0;
+	for (auto i = start + 1; i < pos; i++) {
+		if (plan[i] != ',') {
+			REQUIRE(std::isdigit(static_cast<unsigned char>(plan[i])));
+			estimate = estimate * 10 + static_cast<idx_t>(plan[i] - '0');
+		}
+	}
+	return estimate;
 }
 
 //! The number of files of the scan EXPLAIN shows as "Scanning Files: <n>/<total>", or "" without one
@@ -476,6 +499,34 @@ TEST_CASE("V2 file reader: a table function lists the files a reader reads", "[c
 	                           "EXPLAIN SELECT * FROM (SELECT * FROM list_files() WHERE part = 2) WHERE i > 10") == "");
 	REQUIRE(FileListQueryI64(conn, "SELECT sum(i)::BIGINT FROM list_files() WHERE part = 2 AND i > 10") == 20);
 	file_list_probe.accept_filters = false;
+}
+
+TEST_CASE("V2 file reader: the filter pushdown replaces the estimate of the bind", "[capi_v2][file_reader]") {
+	FileListFixture fixture;
+	auto &conn = fixture.fx.conn;
+	std::string message;
+	REQUIRE(fixture.Register(fixture.function, "read_csv", message) == DUCKDB_V2_ERROR_NONE);
+	file_list_probe.set_cardinality = true;
+	file_list_probe.accept_filters = true;
+	const std::string sql = "SELECT * FROM list_files() WHERE part = 2";
+
+	// a pushdown that narrows the files down without setting an estimate keeps the one of the bind
+	auto bind_estimate = FileListScanEstimate(conn, sql);
+	REQUIRE(bind_estimate > 0);
+	file_list_probe.pushdown_cardinality = 4242;
+	REQUIRE(FileListScanEstimate(conn, sql) == bind_estimate);
+
+	// the estimate of the pushdown replaces it, and the optimizer applies the filters to it as to the bind's
+	file_list_probe.pushdown_cardinality = 4242000;
+	auto pushdown_estimate = FileListScanEstimate(conn, sql);
+	INFO(bind_estimate << " " << pushdown_estimate);
+	REQUIRE(pushdown_estimate >= bind_estimate * 1000 - 1000);
+	REQUIRE(pushdown_estimate <= bind_estimate * 1000 + 1000);
+	// the estimate is a hint: the scan still produces the rows of the files it narrowed down to
+	REQUIRE(FileListQueryI64(conn, "SELECT sum(i)::BIGINT FROM list_files() WHERE part = 2") == 30);
+	file_list_probe.pushdown_cardinality = 0;
+	file_list_probe.accept_filters = false;
+	file_list_probe.set_cardinality = false;
 }
 
 TEST_CASE("V2 file reader: the bind callback sets the options of the reader", "[capi_v2][file_reader]") {
