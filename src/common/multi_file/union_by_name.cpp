@@ -74,7 +74,7 @@ vector<shared_ptr<BaseUnionData>> UnionByName::UnionCols(ClientContext &context,
 	auto union_readers = ReadUnionData(context, files, options, file_options, multi_file_reader, interface);
 
 	// now combine the result schemas
-	interface.CombineSchemas(context, union_readers, file_options.union_by_name, union_col_types, union_col_names);
+	interface.CombineSchemas(context, union_readers, file_options.SchemaIsUnion(), union_col_types, union_col_names);
 	return union_readers;
 }
 

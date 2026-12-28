@@ -55,6 +55,9 @@ public:
 	optional_idx file_list_idx;
 	//! The set of columns for the current file
 	vector<MultiFileColumnDefinition> columns;
+	//! Whether the file determines a schema. A file that does not (e.g. an empty file) has no say in the columns of
+	//! the scan, and reads NULL for all of them
+	bool has_schema = true;
 	//! The column ids to read from the file
 	MultiFileLocalColumnIds<MultiFileLocalColumnId> column_ids;
 	//! The column indexes to read from the file
@@ -184,6 +187,8 @@ public:
 	shared_ptr<BaseFileReader> reader;
 	vector<string> names;
 	vector<LogicalType> types;
+	//! Whether the file determines a schema - see BaseFileReader::has_schema
+	bool has_schema = true;
 
 	const string &GetFileName() {
 		return file.path;

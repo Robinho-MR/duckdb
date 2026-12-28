@@ -189,7 +189,7 @@ struct NameMapper : public ColumnMapper {
 			return FieldIdMapper::GetDefault(context, column);
 		}
 		// no explicit default and no match
-		if (is_root) {
+		if (is_root && mapper.ReaderHasSchema()) {
 			// no match found in a root column - throw an error
 			mapper.ThrowColumnNotFoundError(column.GetIdentifierName());
 		}

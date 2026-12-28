@@ -234,7 +234,8 @@ static unique_ptr<FunctionData> ReadSingleCSVFileBind(ClientContext &context, Ta
 		VerifyForceNotNull(options, names);
 	}
 	ApplyForceNotNull(options, names);
-	if (!file_options.union_by_name) {
+	if (!file_options.union_by_name && !(file_input.multi_file_scan && file_options.maximum_sample_files > 1)) {
+		// when the schemas of several files are combined a column without values is resolved after combining
 		for (auto &type : return_types) {
 			if (type.id() == LogicalTypeId::SQLNULL) {
 				// if we cannot tell the type of a column we default to the highest type, a VARCHAR
@@ -248,85 +249,10 @@ static unique_ptr<FunctionData> ReadSingleCSVFileBind(ClientContext &context, Ta
 	return std::move(result);
 }
 
-//! Combine the schemas of several CSV files the way the multi-file sniffer does - the resulting CSV schema is
-//! handed to the bind of every file, whose dialect is then sniffed and reconciled with it
-static unique_ptr<FunctionData> ReadSingleCSVFileCombineSchema(ClientContext &context,
-                                                               TableFunctionCombineSchemaInput &input,
-                                                               vector<LogicalType> &return_types,
-                                                               vector<Identifier> &names) {
-	if (input.union_by_name) {
-		// the columns of the files were unified by name - the options that name columns apply to the result of that
-		auto &options = input.bind_data[0].get().Cast<ReadSingleCSVFileData>().options;
-		VerifyForceNotNull(options, names);
-		if (!options.sql_types_per_column.empty()) {
-			const auto exception = CSVError::ColumnTypesError(options.sql_types_per_column, names);
-			if (!exception.error_message.empty()) {
-				throw BinderException(exception.error_message);
-			}
-			for (idx_t i = 0; i < names.size(); i++) {
-				auto entry = options.sql_types_per_column.find(names[i]);
-				if (entry != options.sql_types_per_column.end()) {
-					return_types[i] = options.sql_type_list[entry->second];
-				}
-			}
-		}
-		for (auto &type : return_types) {
-			if (type.id() == LogicalTypeId::SQLNULL) {
-				// if we cannot tell the type of a column we default to the highest type, a VARCHAR
-				type = LogicalType::VARCHAR;
-			}
-		}
-		// the files have different columns - every file is read the way it was bound
-		return nullptr;
-	}
-	optional_ptr<const ReadSingleCSVFileData> first_file;
-	CSVSchema best_schema;
-	for (auto &bind_data : input.bind_data) {
-		auto &csv_data = bind_data.get().Cast<ReadSingleCSVFileData>();
-		if (csv_data.csv_schema.Empty()) {
-			// the schema of this file was not sniffed - fall back to combining the types
-			return nullptr;
-		}
-		auto schema = csv_data.csv_schema;
-		if (first_file && schema.IsEmptyFile()) {
-			// a file without any data contributes no columns to the schema of the scan
-			schema = CSVSchema(true);
-		}
-		if (!first_file) {
-			first_file = csv_data;
-		}
-		if (best_schema.Empty() || best_schema.GetRowsRead() == 0) {
-			// a schema is better than no schema, and any schema beats one without data rows
-			best_schema = schema;
-		} else if (schema.GetRowsRead() != 0) {
-			best_schema.MergeSchemas(schema, first_file->options.null_padding.GetValue());
-		}
-	}
-	if (!first_file) {
-		return nullptr;
-	}
-	if (best_schema.Empty()) {
-		throw InvalidInputException("No columns found in CSV files. Provide the columns option or ensure at least one "
-		                            "file contains a header or data row.");
-	}
-	best_schema.ReplaceNullWithVarchar();
-	names = StringsToIdentifiers(best_schema.GetNames());
-	return_types = best_schema.GetTypes();
-	VerifyForceNotNull(first_file->options, names);
-
-	auto result = make_uniq<ReadSingleCSVFileData>();
-	// the options that were sniffed on the first file are the starting point for every file of the scan. The
-	// columns are not set on them - they are carried by the CSV schema, which each file is reconciled with
-	result->options = first_file->options;
-	result->options.dialect_options.num_cols = names.size();
-	// the buffer manager of the first file is kept, like the multi-file sniffer does - it tells the scan whether
-	// the files can be read ahead, and the first file does not need to be opened again
-	result->buffer_manager = first_file->buffer_manager;
-	result->csv_schema = best_schema;
-	result->csv_names = names;
-	result->csv_types = return_types;
-	result->Finalize();
-	return std::move(result);
+static bool ReadSingleCSVFileHasSchema(const FunctionData &bind_data) {
+	// a file without any data has no say in the schema of the scan
+	auto &csv_data = bind_data.Cast<ReadSingleCSVFileData>();
+	return csv_data.csv_schema.Empty() || !csv_data.csv_schema.IsEmptyFile();
 }
 
 static unique_ptr<GlobalTableFunctionState> ReadSingleCSVFileInitGlobal(ClientContext &context,
@@ -577,7 +503,9 @@ TableFunction ReadCSVTableFunction::GetMultiFileFunction(Identifier name) {
 	settings.maximum_sample_files = 32;
 	// the schemas of the sampled files are reconciled with one another - every file must have every column
 	settings.sampled_schema_is_union = false;
-	settings.combine_schema = ReadSingleCSVFileCombineSchema;
+	// with null_padding the columns of the other files are added to the schema instead - files missing them read NULL
+	settings.expand_columns_parameter = "null_padding";
+	settings.has_file_schema = ReadSingleCSVFileHasSchema;
 	settings.claim_batch = ReadSingleCSVFileClaimBatch;
 	settings.finish_batch = ReadSingleCSVFileFinishBatch;
 	settings.supports_read_ahead = ReadSingleCSVFileSupportsReadAhead;

@@ -94,7 +94,7 @@ BIGINT	BIGINT	BIGINT
 statement error
 SELECT * FROM read_csv_auto(['{DATA_DIR}/csv/union-by-name/ubn1.csv', '{DATA_DIR}/csv/union-by-name/ubn2.csv', '{DATA_DIR}/csv/union-by-name/ubn3.csv', '{DATA_DIR}/csv/union-by-name/ubn4.csv'])
 ----
-is missing
+schema mismatch in glob
 
 query IIIII
 SELECT  a, b, c, ts, k

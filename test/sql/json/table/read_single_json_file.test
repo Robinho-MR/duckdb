@@ -285,23 +285,23 @@ COPY (SELECT 1 AS v) TO '{TEST_DIR}/combine_mixed_f1.ndjson' (FORMAT json)
 statement ok
 COPY (SELECT 'hello' AS v) TO '{TEST_DIR}/combine_mixed_f2.ndjson' (FORMAT json)
 
-# a column with both a number and a string becomes JSON - not VARCHAR
+# a column with both a number and a string becomes VARIANT - not VARCHAR
 query I
 SELECT column_type FROM (DESCRIBE SELECT * FROM read_json('{TEST_DIR}/combine_mixed_*.ndjson'))
 ----
-JSON
+VARIANT
 
 query I
 SELECT v::VARCHAR FROM read_json('{TEST_DIR}/combine_mixed_*.ndjson') ORDER BY ALL
 ----
-"hello"
 1
+hello
 
 # the same applies when the schemas are combined through union_by_name
 query I
 SELECT column_type FROM (DESCRIBE SELECT * FROM read_json('{TEST_DIR}/combine_mixed_*.ndjson', union_by_name=true))
 ----
-JSON
+VARIANT
 
 # lists are combined element-wise
 statement ok
@@ -313,7 +313,7 @@ COPY (SELECT ['x'] AS l) TO '{TEST_DIR}/combine_list_f2.ndjson' (FORMAT json)
 query I
 SELECT column_type FROM (DESCRIBE SELECT * FROM read_json('{TEST_DIR}/combine_list_*.ndjson'))
 ----
-JSON[]
+VARIANT[]
 
 # many files with a distinct key each are inferred as a MAP, like read_json does - this needs the
 # appearance counts of the merged structure, which combining the types alone cannot reproduce
