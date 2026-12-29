@@ -1,4 +1,5 @@
 #include "duckdb/common/hive_partitioning.hpp"
+#include "duckdb/common/path.hpp"
 
 #include "duckdb/common/uhugeint.hpp"
 #include "duckdb/execution/expression_executor.hpp"
@@ -267,13 +268,14 @@ std::map<string, string> HivePartitioning::Parse(const string &filename) {
 	idx_t partition_start = 0;
 	idx_t equality_sign = 0;
 	bool candidate_partition = true;
+	const bool backslash_separates = Path::BackslashIsSeparator(filename);
 	std::map<string, string> result;
 	for (idx_t c = 0; c < filename.size(); c++) {
 		if (filename[c] == '?' || filename[c] == '\n') {
 			// get parameter or newline - not a partition
 			candidate_partition = false;
 		}
-		if (filename[c] == '\\' || filename[c] == '/') {
+		if (filename[c] == '/' || (backslash_separates && filename[c] == '\\')) {
 			// separator
 			if (candidate_partition && equality_sign > partition_start) {
 				// we found a partition with an equality sign

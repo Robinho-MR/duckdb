@@ -53,6 +53,17 @@ SELECT path_join('s3://foo', 'bar/baz');
 ----
 s3://foo/bar/baz
 
+# a backslash is a file name character in URIs on all platforms
+query I
+SELECT path_join('s3://foo/d', 'p0=a\b', 'k=1');
+----
+s3://foo/d/p0=a\b/k=1
+
+query I
+SELECT path_join('s3://foo/p0=a\b', '..');
+----
+s3://foo/
+
 query I
 SELECT path_join('s3://foo', '..');
 ----
