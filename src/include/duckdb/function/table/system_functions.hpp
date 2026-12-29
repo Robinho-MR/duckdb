@@ -8,7 +8,7 @@
 
 #pragma once
 
-#include "duckdb/function/table_function.hpp"
+#include "duckdb/function/table_function_decl.hpp"
 #include "duckdb/parser/column_definition.hpp"
 #include "duckdb/function/built_in_functions.hpp"
 
@@ -43,6 +43,10 @@ struct PragmaPlatform {
 };
 
 struct PragmaDatabaseSize {
+	static void RegisterFunction(BuiltinFunctions &set);
+};
+
+struct DuckDBReplacementScansFun {
 	static void RegisterFunction(BuiltinFunctions &set);
 };
 
@@ -167,6 +171,10 @@ struct DuckDBLogContextFun {
 	static void RegisterFunction(BuiltinFunctions &set);
 };
 
+struct DuckDBLogSinkTypesFun {
+	static void RegisterFunction(BuiltinFunctions &set);
+};
+
 struct DuckDBLogTypesFun {
 	static void RegisterFunction(BuiltinFunctions &set);
 };
@@ -212,6 +220,10 @@ struct DuckDBSecretTypesFun {
 };
 
 struct DuckDBSequencesFun {
+	static void RegisterFunction(BuiltinFunctions &set);
+};
+
+struct DuckDBStorageExtensionsFun {
 	static void RegisterFunction(BuiltinFunctions &set);
 };
 

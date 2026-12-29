@@ -46,6 +46,20 @@ static void SegmentAndNormalizePath(string::const_iterator begin, string::const_
 	MaybeAppendSegment(segments, prev_pos, end);
 }
 
+#if defined(_WIN32)
+// \\server\share\... or \\?\..., where every separator may also be written as '/'
+static bool IsUNCPath(const string &raw) {
+	if (raw.size() < 5 || !IsPathSeparator(raw[0]) || !IsPathSeparator(raw[1])) {
+		return false;
+	}
+	if (raw[0] == '/' && IsPathSeparator(raw[2])) {
+		// "///a/b" has no server, treat it as a local path
+		return false;
+	}
+	return raw.find_first_of(R"(/\)", 3) != string::npos;
+}
+#endif
+
 // ---------------------------------------------------------------------------
 // Public methods (order matches path.hpp)
 // ---------------------------------------------------------------------------
@@ -83,8 +97,7 @@ Path Path::FromString(const string &raw, bool windows_rules) {
 		path_offset = ParseFileSchemes(raw, parsed);
 	}
 #if defined(_WIN32)
-	else if (windows_rules && raw.size() >= 5 && StringUtil::StartsWith(raw, R"(\\)") &&
-	         raw.find_first_of('\\', 3) != string::npos) {
+	else if (windows_rules && IsUNCPath(raw)) {
 		path_offset = ParseUNCScheme(raw, parsed);
 	}
 #endif
@@ -354,7 +367,11 @@ size_t Path::ParseFileSchemes(const string &input, Path &parsed) {
 // - anchor = "\"
 // - path = < the rest >
 //
-size_t Path::ParseUNCScheme(const string &input, Path &parsed) {
+// Windows treats '/' and '\' the same here, so //server/share is parsed as \\server\share
+//
+size_t Path::ParseUNCScheme(const string &raw, Path &parsed) {
+	// this keeps the length the same, so offsets into input are also valid for raw
+	const auto input = StringUtil::Replace(raw, "/", "\\");
 	D_ASSERT(input.size() >= 4 && input[0] == '\\' && input[1] == '\\');
 
 	static const char extended_prefix[] = R"(\\?\)";
@@ -372,10 +389,10 @@ size_t Path::ParseUNCScheme(const string &input, Path &parsed) {
 
 	const auto server_begin = extended_unc ? sizeof(extended_unc_prefix) - 1 : 2;
 	const auto share_begin = input.find_first_of('\\', server_begin) + 1;
-	auto pos = input.find_first_of("/\\", share_begin);
+	auto pos = input.find_first_of('\\', share_begin);
 	const auto share_len = (pos == string::npos ? input.size() : pos) - share_begin;
 	if (share_begin - server_begin <= 1 || share_len == 0) {
-		throw InvalidInputException("Path: UNC path missing server\\share: %s", input);
+		throw InvalidInputException("Path: UNC path missing server\\share: %s", raw);
 	}
 
 	parsed.scheme = extended_unc ? extended_unc_prefix : R"(\\)";
