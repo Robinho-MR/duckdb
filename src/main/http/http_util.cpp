@@ -1,9 +1,11 @@
 #include "duckdb/main/context.hpp"
+#include "duckdb/common/types/timestamp.hpp"
 #include "duckdb/common/multi_file/multi_file_list.hpp"
 #include "duckdb/common/exception/http_exception.hpp"
 #include "duckdb/common/hash_functions.hpp"
 #include "duckdb/common/operator/cast_operators.hpp"
 #include "duckdb/common/string_util.hpp"
+#include "duckdb/common/time_point.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/client_data.hpp"
 #include "duckdb/main/database.hpp"
@@ -12,6 +14,7 @@
 #include "duckdb/common/file_lookup_info.hpp"
 #include "duckdb/main/http/http_retry_budget.hpp"
 #include "duckdb/main/settings/http.hpp"
+#include "duckdb/common/enum_util.hpp"
 
 namespace duckdb {
 
@@ -133,8 +136,11 @@ const HTTPRequestError &HTTPResponse::GetRequestError() const {
 	return request_error;
 }
 
-string HTTPResponse::GetError() const {
-	return HasRequestError() ? request_error.ToString() : reason;
+string HTTPResponse::GetDiagnostic() const {
+	if (HasRequestError()) {
+		return request_error.ToString() + retry_note;
+	}
+	return (reason.empty() ? HTTPUtil::GetStatusMessage(status) : reason) + retry_note;
 }
 
 HTTPUtil::HTTPUtil() {
@@ -264,6 +270,11 @@ BaseRequest::BaseRequest(
       response_headers_handler(std::move(response_headers_handler)),
       response_content_handler(std::move(response_content_handler)) {
 	HTTPUtil::DecomposeURL(url, path, proto_host_port);
+}
+
+void BaseRequest::ResetAttemptState() {
+	metrics = {};
+	response_delivery.Reset();
 }
 
 bool BaseRequest::OnResponseHeaders(unique_ptr<HTTPResponse> response) noexcept {
@@ -397,22 +408,13 @@ unique_ptr<HTTPClient> HTTPUtil::InitializeClientWithPolicy(BaseRequest &request
 }
 
 unique_ptr<HTTPResponse> HTTPUtil::SendRequestOnce(BaseRequest &request, HTTPClient &client) {
-	// When logging is enabled, we collect request timings
-	if (request.params.logger) {
-		request.have_request_timing = request.params.logger->ShouldLog(HTTPLogType::NAME, HTTPLogType::LEVEL);
-	}
-
 	unique_ptr<HTTPResponse> response;
 	try {
-		request.request_system_start = Timestamp::GetCurrentTimestamp();
-		request.request_monotonic_start = TimePoint::Tick();
 		response = client.Request(request);
 	} catch (...) {
-		request.request_monotonic_end = TimePoint::Tick();
 		LogRequest(request, nullptr);
 		throw;
 	}
-	request.request_monotonic_end = TimePoint::Tick();
 	LogRequest(request, response ? response.get() : nullptr);
 	return response;
 }
@@ -546,12 +548,6 @@ void HTTPUtil::DecomposeURL(const string &input, string &path_out, string &proto
 	}
 }
 
-static void ResetAttemptState(BaseRequest &request) {
-	request.have_time_to_fst_byte = false;
-	request.time_to_fst_byte_sec = 0;
-	request.bytes_received = 0;
-}
-
 static HTTPRetryDecision GetRetryDecision(const BaseRequest &request, const HTTPResponse &response) {
 	if (!HTTPUtil::IsIdempotent(request.type) || !response.ShouldRetry()) {
 		return HTTPRetryDecision::Finish();
@@ -565,6 +561,22 @@ static HTTPRetryDecision GetRetryDecision(const BaseRequest &request, const HTTP
 		                                                                      : string());
 	}
 	return HTTPRetryDecision::Retry();
+}
+
+static string GetRetryNote(const BaseRequest &request, HTTPRetryStopReason stop_reason, bool retried) {
+	switch (stop_reason) {
+	case HTTPRetryStopReason::NONE:
+		return string();
+	case HTTPRetryStopReason::RETRY_LIMIT:
+		return retried ? " (retry limit reached)" : string();
+	case HTTPRetryStopReason::HOST_QUOTA:
+		return StringUtil::Format(" (retry quota for '%s' exhausted: requests to this host keep failing)",
+		                          request.proto_host_port);
+	case HTTPRetryStopReason::CORRECTION_LIMIT:
+		return " (request correction limit reached)";
+	default:
+		throw InternalException("Invalid HTTP retry stop reason");
+	}
 }
 
 // Core retries eligible methods and responses within the shared budget.
@@ -582,23 +594,26 @@ unique_ptr<HTTPResponse> HTTPUtil::ExecuteRequestWithRetry(const std::function<u
 	retry_budget->BindQuota(params.http_util.GetRetryQuota(request.proto_host_port));
 
 	unique_ptr<HTTPResponse> response;
+	const auto retries_before = retry_budget->RetriesUsed();
 	const auto stop_reason = retry_budget->Run(
 	    [&]() {
 		    response.reset();
-		    ResetAttemptState(request);
-		    request.response_delivery.Reset();
+		    request.ResetAttemptState();
 		    // Attempts are numbered per operation, so a re-send after a correction counts as the attempt it is, the
 		    // bound grows with such re-sends, which do not consume retries.
 		    const auto attempt = retry_budget->BeginAttempt();
-		    params.http_util.PrepareAttempt(request, attempt, retry_budget->MaxAttempts());
+		    const bool single_attempt = !request.automatic_retries && !request.retry_budget;
+		    params.http_util.PrepareAttempt(request, attempt, single_attempt ? 1 : retry_budget->MaxAttempts());
 		    response = on_request();
 		    if (!response) {
 			    auto method = EnumUtil::ToString(request.type);
 			    throw IOException("HTTP provider returned no response for HTTP %s to '%s'", method, request.url);
 		    }
 		    response->url = request.url;
-		    return request.response_delivery.CallbackStopped() ? HTTPRetryDecision::Finish()
-		                                                       : GetRetryDecision(request, *response);
+		    if (!request.automatic_retries || request.response_delivery.CallbackStopped()) {
+			    return HTTPRetryDecision::Finish();
+		    }
+		    return GetRetryDecision(request, *response);
 	    },
 	    retry_cb);
 
@@ -606,40 +621,11 @@ unique_ptr<HTTPResponse> HTTPUtil::ExecuteRequestWithRetry(const std::function<u
 	// an error document behind HTTP 200 is a failure or a retry there and must not refund the retry it consumed.
 	response->retry_stop_reason = stop_reason;
 	retry_budget->RecordStatusOutcome(stop_reason == HTTPRetryStopReason::NONE && response->Success());
+	response->retry_note = GetRetryNote(request, stop_reason, retry_budget->RetriesUsed() > retries_before);
 	return response;
 }
 
-static string GetRetryNote(const BaseRequest &request, HTTPRetryStopReason stop_reason) {
-	switch (stop_reason) {
-	case HTTPRetryStopReason::NONE:
-		return string();
-	case HTTPRetryStopReason::RETRY_LIMIT:
-		return " (retry limit reached)";
-	case HTTPRetryStopReason::HOST_QUOTA:
-		return StringUtil::Format(" (retry quota for '%s' exhausted: requests to this host keep failing)",
-		                          request.proto_host_port);
-	case HTTPRetryStopReason::CORRECTION_LIMIT:
-		return " (request correction limit reached)";
-	default:
-		throw InternalException("Invalid HTTP retry stop reason");
-	}
-}
-
-static void AppendRetryQuotaNote(const BaseRequest &request, HTTPResponse &response) {
-	if (response.retry_stop_reason != HTTPRetryStopReason::HOST_QUOTA) {
-		return;
-	}
-	const auto note = GetRetryNote(request, response.retry_stop_reason);
-	// A received error keeps its status, the note goes to the field GetError() reports.
-	if (response.HasRequestError()) {
-		auto &error = response.request_error;
-		error = {error.GetType(), error.GetMessage() + note};
-	} else {
-		response.reason += note;
-	}
-}
-
-void HTTPUtil::ApplyErrorPolicy(const BaseRequest &request, HTTPResponse &response) {
+void HTTPUtil::ApplyErrorPolicy(const BaseRequest &request, const HTTPResponse &response) {
 	if (response.Success() && response.retry_stop_reason == HTTPRetryStopReason::NONE) {
 		return;
 	}
@@ -659,16 +645,14 @@ void HTTPUtil::ApplyErrorPolicy(const BaseRequest &request, HTTPResponse &respon
 		throw InternalException("Invalid HTTP error policy");
 	}
 	if (return_error) {
-		AppendRetryQuotaNote(request, response);
 		return;
 	}
-	const auto retry_note = GetRetryNote(request, response.retry_stop_reason);
 	auto method = EnumUtil::ToString(request.type);
 	if (!response.HasRequestError()) {
 		throw HTTPException(response, "Request returned HTTP %d for HTTP %s to '%s'%s",
-		                    static_cast<int>(response.status), method, request.url, retry_note);
+		                    static_cast<int>(response.status), method, request.url, response.retry_note);
 	}
-	throw IOException("%s error for HTTP %s to '%s'%s", response.GetError(), method, request.url, retry_note);
+	throw IOException("%s error for HTTP %s to '%s'", response.GetDiagnostic(), method, request.url);
 }
 
 void HTTPParams::Initialize(Context &context) {
@@ -710,25 +694,38 @@ unique_ptr<HTTPParams> HTTPUtil::InitializeParameters(Context &context, optional
 
 unique_ptr<HTTPResponse> HTTPClient::Request(BaseRequest &request) {
 	// Direct sends can reuse a request without entering the retry loop.
-	request.response_delivery.Reset();
-	switch (request.type) {
-	case RequestType::GET_REQUEST:
-		return Get(request.Cast<GetRequestInfo>());
-	case RequestType::PUT_REQUEST:
-		return Put(request.Cast<PutRequestInfo>());
-	case RequestType::HEAD_REQUEST:
-		return Head(request.Cast<HeadRequestInfo>());
-	case RequestType::DELETE_REQUEST:
-		return Delete(request.Cast<DeleteRequestInfo>());
-	case RequestType::POST_REQUEST:
-		return Post(request.Cast<PostRequestInfo>());
-	case RequestType::OPTIONS_REQUEST:
-		return Options(request.Cast<OptionsRequestInfo>());
-	case RequestType::PATCH_REQUEST:
-		return Patch(request.Cast<PatchRequestInfo>());
-	default:
-		throw InternalException("Unsupported request type");
+	request.ResetAttemptState();
+	request.metrics.start_time = Timestamp::GetCurrentTimestamp();
+	const auto start = TimePoint::Tick();
+	auto dispatch = [&]() {
+		switch (request.type) {
+		case RequestType::GET_REQUEST:
+			return Get(request.Cast<GetRequestInfo>());
+		case RequestType::PUT_REQUEST:
+			return Put(request.Cast<PutRequestInfo>());
+		case RequestType::HEAD_REQUEST:
+			return Head(request.Cast<HeadRequestInfo>());
+		case RequestType::DELETE_REQUEST:
+			return Delete(request.Cast<DeleteRequestInfo>());
+		case RequestType::POST_REQUEST:
+			return Post(request.Cast<PostRequestInfo>());
+		case RequestType::OPTIONS_REQUEST:
+			return Options(request.Cast<OptionsRequestInfo>());
+		case RequestType::PATCH_REQUEST:
+			return Patch(request.Cast<PatchRequestInfo>());
+		default:
+			throw InternalException("Unsupported request type");
+		}
+	};
+	unique_ptr<HTTPResponse> response;
+	try {
+		response = dispatch();
+	} catch (...) {
+		request.metrics.duration_us = start.ElapsedMicros();
+		throw;
 	}
+	request.metrics.duration_us = start.ElapsedMicros();
+	return response;
 }
 
 unique_ptr<HTTPResponse> HTTPClient::Patch(PatchRequestInfo &info) {
