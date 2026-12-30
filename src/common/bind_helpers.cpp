@@ -94,7 +94,7 @@ vector<bool> ParseColumnList(const Value &value, const vector<Identifier> &names
 	if (value.IsNull()) {
 		throw BinderException("%s expects a column list or * as parameter, it can't be a NULL value", option_name);
 	}
-	auto &children = ListValue::GetChildren(value);
+	auto children = ListValue::GetChildren(value);
 	// accept '*' as single argument
 	if (children.size() == 1 && children[0].type().id() == LogicalTypeId::VARCHAR &&
 	    children[0].GetValue<string>() == "*") {
@@ -151,7 +151,7 @@ vector<idx_t> ParseColumnsOrdered(const Value &value, const vector<Identifier> &
 		}
 		throw BinderException("%s expects a column list or * as parameter", option_name);
 	}
-	auto &children = ListValue::GetChildren(value);
+	auto children = ListValue::GetChildren(value);
 	// accept '*' as single argument
 	if (children.size() == 1 && children[0].type().id() == LogicalTypeId::VARCHAR &&
 	    children[0].GetValue<string>() == "*") {

@@ -98,7 +98,7 @@ static unique_ptr<ParsedExpression> NamedArgument(const Identifier &name, const 
 
 static unique_ptr<ParsedExpression> StructExpression(const Value &value) {
 	auto &type = value.type();
-	auto &children = StructValue::GetChildren(value);
+	auto children = StructValue::GetChildren(value);
 	if (StructType::IsUnnamed(type)) {
 		return make_uniq<FunctionExpression>(QualifiedName("system", "main", "row"), ChildExpressions(children));
 	}
@@ -116,7 +116,7 @@ static unique_ptr<ParsedExpression> MapExpression(const Value &value) {
 	vector<unique_ptr<ParsedExpression>> keys;
 	vector<unique_ptr<ParsedExpression>> values;
 	for (auto &entry : MapValue::GetChildren(value)) {
-		auto &pair = StructValue::GetChildren(entry);
+		auto pair = StructValue::GetChildren(entry);
 		keys.push_back(ConstantExpression::FromValue(pair[0]));
 		values.push_back(ConstantExpression::FromValue(pair[1]));
 	}
@@ -232,7 +232,7 @@ static unique_ptr<ParsedExpression> NestedValueExpression(const LogicalType &typ
 		vector<Value> keys, values;
 		if (value) {
 			for (auto &entry : MapValue::GetChildren(*value)) {
-				auto &children = StructValue::GetChildren(entry);
+				auto children = StructValue::GetChildren(entry);
 				keys.push_back(children[0]);
 				values.push_back(children[1]);
 			}
@@ -245,7 +245,11 @@ static unique_ptr<ParsedExpression> NestedValueExpression(const LogicalType &typ
 	}
 	if (type.id() == LogicalTypeId::UNION && UnionType::GetMemberCount(type) == 1) {
 		auto &member_type = UnionType::GetMemberType(type, 0);
-		auto child = NestedValueExpression(member_type, value ? &UnionValue::GetValue(*value) : nullptr);
+		Value member_value;
+		if (value) {
+			member_value = UnionValue::GetValue(*value);
+		}
+		auto child = NestedValueExpression(member_type, value ? optional_ptr<const Value>(&member_value) : nullptr);
 		vector<FunctionArgument> arguments;
 		arguments.emplace_back(UnionType::GetMemberName(type, 0), std::move(child));
 		unique_ptr<ParsedExpression> result =
@@ -254,7 +258,8 @@ static unique_ptr<ParsedExpression> NestedValueExpression(const LogicalType &typ
 	}
 	vector<FunctionArgument> arguments;
 	child_list_t<LogicalType> child_types;
-	optional_ptr<const vector<Value>> children;
+	vector<Value> children;
+	bool has_children = false;
 	string function;
 	switch (type.id()) {
 	case LogicalTypeId::TUPLE:
@@ -263,19 +268,22 @@ static unique_ptr<ParsedExpression> NestedValueExpression(const LogicalType &typ
 		child_types = StructType::GetChildTypes(type);
 		if (value) {
 			children = StructValue::GetChildren(*value);
+			has_children = true;
 		}
 		break;
 	case LogicalTypeId::LIST:
 		function = "list_value";
 		if (value) {
 			children = ListValue::GetChildren(*value);
+			has_children = true;
 		}
-		child_types.resize(children ? children->size() : 1, {Identifier(), ListType::GetChildType(type)});
+		child_types.resize(has_children ? children.size() : 1, {Identifier(), ListType::GetChildType(type)});
 		break;
 	case LogicalTypeId::ARRAY:
 		function = "array_value";
 		if (value) {
 			children = ArrayValue::GetChildren(*value);
+			has_children = true;
 		}
 		child_types.resize(ArrayType::GetSize(type), {Identifier(), ArrayType::GetChildType(type)});
 		break;
@@ -283,7 +291,8 @@ static unique_ptr<ParsedExpression> NestedValueExpression(const LogicalType &typ
 		throw NotImplementedException("The nested value type has no SQL constructor");
 	}
 	for (idx_t i = 0; i < child_types.size(); i++) {
-		auto child = NestedValueExpression(child_types[i].second, children ? &(*children)[i] : nullptr);
+		auto child = NestedValueExpression(child_types[i].second,
+		                                   has_children ? optional_ptr<const Value>(&children[i]) : nullptr);
 		auto name = function == "struct_pack" ? child_types[i].first : Identifier();
 		child->SetAlias(name);
 		arguments.emplace_back(function == "struct_pack" ? name.AsSet() : name, std::move(child));
@@ -404,14 +413,14 @@ unique_ptr<ParsedExpression> ConstantExpression::FromValue(const Value &value) {
 		return CastTo(type, CastTo(payload.type(), FromValue(payload)));
 	}
 	case LogicalTypeId::LIST: {
-		auto &children = ListValue::GetChildren(value);
+		auto children = ListValue::GetChildren(value);
 		if (children.empty()) {
 			return CastTo(type, ListValueExpression({}));
 		}
 		return ListValueExpression(ChildExpressions(children));
 	}
 	case LogicalTypeId::ARRAY: {
-		auto &children = ArrayValue::GetChildren(value);
+		auto children = ArrayValue::GetChildren(value);
 		if (children.empty()) {
 			return CastTo(type, ListValueExpression({}));
 		}

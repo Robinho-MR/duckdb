@@ -83,7 +83,7 @@ void RequireList(const Vector &input, const Value &actual, const SourceList &lis
 	if (list.is_null) {
 		return;
 	}
-	auto &elements = ListValue::GetChildren(actual);
+	auto elements = ListValue::GetChildren(actual);
 	REQUIRE(elements.size() == list.rows.size());
 	for (idx_t i = 0; i < elements.size(); i++) {
 		RequireSameValue(input.GetValue(list.rows[i]), elements[i]);
@@ -328,7 +328,7 @@ TEST_CASE("VectorWriter<VectorVariantType> writes nested VARIANT children", "[va
 			if (row == null_row) {
 				continue;
 			}
-			auto &fields = StructValue::GetChildren(value);
+			auto fields = StructValue::GetChildren(value);
 			RequireSameValue(input.GetValue(row), fields[0]);
 			REQUIRE(fields[1].GetValue<int64_t>() == NumericCast<int64_t>(row));
 		}
@@ -359,10 +359,10 @@ TEST_CASE("VectorWriter<VectorVariantType> writes nested VARIANT children", "[va
 			if (lists[i].is_null) {
 				continue;
 			}
-			auto &elements = ListValue::GetChildren(value);
+			auto elements = ListValue::GetChildren(value);
 			REQUIRE(elements.size() == lists[i].rows.size());
 			for (idx_t j = 0; j < elements.size(); j++) {
-				RequireSameValue(input.GetValue(lists[i].rows[j]), StructValue::GetChildren(elements[j])[0]);
+				RequireSameValue(input.GetValue(lists[i].rows[j]), StructValue::GetChild(elements[j], 0));
 			}
 		}
 	}
@@ -390,7 +390,7 @@ TEST_CASE("VectorWriter<VectorVariantType> writes nested VARIANT children", "[va
 		result.Verify();
 		for (idx_t outer_idx = 0; outer_idx < outer_count; outer_idx++) {
 			auto value = result.GetValue(outer_idx);
-			auto &inner = ListValue::GetChildren(value);
+			auto inner = ListValue::GetChildren(value);
 			REQUIRE(inner.size() == lists.size());
 			for (idx_t i = 0; i < lists.size(); i++) {
 				RequireList(input, inner[i], lists[i]);
@@ -429,11 +429,11 @@ TEST_CASE("VectorWriter<VectorVariantType> shares its state between the writers 
 	idx_t object_count = 0;
 	for (idx_t list_idx = 0; list_idx < list_count; list_idx++) {
 		auto value = result.GetValue(list_idx);
-		auto &elements = ListValue::GetChildren(value);
+		auto elements = ListValue::GetChildren(value);
 		REQUIRE(elements.size() == list_length);
 		for (idx_t element_idx = 0; element_idx < list_length; element_idx++) {
 			const auto row = element_idx % 2 ? object_row : (list_idx + element_idx) % count;
-			RequireSameValue(input.GetValue(row), StructValue::GetChildren(elements[element_idx])[0]);
+			RequireSameValue(input.GetValue(row), StructValue::GetChild(elements[element_idx], 0));
 			object_count += row == object_row;
 		}
 	}

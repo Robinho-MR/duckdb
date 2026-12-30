@@ -127,7 +127,7 @@ TEST_CASE("Test RowGroupCollection::ScanRange with ARRAY of STRUCT with NULLs", 
 			int32_t expected_id = 2040 + static_cast<int32_t>(checked);
 			REQUIRE(chunk.GetValue(0, r) == Value::INTEGER(expected_id));
 			auto arr_val = chunk.GetValue(1, r);
-			auto &elems = ArrayValue::GetChildren(arr_val);
+			auto elems = ArrayValue::GetChildren(arr_val);
 			REQUIRE(elems.size() == 2);
 			if (expected_id % 3 == 0) {
 				REQUIRE(elems[0].IsNull());

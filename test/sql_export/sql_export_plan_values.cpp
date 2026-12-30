@@ -218,7 +218,7 @@ TEST_CASE("Logical plan SQL export verifies unordered VALUES list canonicalizers
 			REQUIRE(ast->GetTypes() == direct->GetTypes());
 			for (auto result : {generated.get(), ast.get()}) {
 				auto value = result->Collection().GetValue(0, 0);
-				auto &values = ListValue::GetChildren(value);
+				auto values = ListValue::GetChildren(value);
 				REQUIRE(values.size() == 6);
 				REQUIRE(std::count(values.begin(), values.end(), Value("b")) == 3);
 				REQUIRE(std::count(values.begin(), values.end(), Value("B")) == 3);

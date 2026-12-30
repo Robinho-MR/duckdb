@@ -25,7 +25,7 @@ OpenFileInfo OpenFileInfo::FromValue(const Value &input, const Identifier &funct
 	}
 	// a file specified as a struct holds the path in the "filename" field - every other field is an open option
 	auto &child_types = StructType::GetChildTypes(input.type());
-	auto &children = StructValue::GetChildren(input);
+	auto children = StructValue::GetChildren(input);
 	OpenFileInfo result;
 	auto extended_info = make_shared_ptr<ExtendedOpenFileInfo>();
 	bool found_path = false;

@@ -283,7 +283,7 @@ vector<LogicalType> ReadStoredKeyTypes(const UnboundIndex &unbound_index, const 
 	    ListType::GetChildType(record.type()).id() != LogicalTypeId::TYPE) {
 		throw corrupt(StringUtil::Format("is not a list of types (%s)", record.ToSQLString()));
 	}
-	auto &stored_types = ListValue::GetChildren(record);
+	auto stored_types = ListValue::GetChildren(record);
 	auto result = vector<LogicalType>::WithCapacity(stored_types.size());
 	for (auto &stored : stored_types) {
 		if (stored.IsNull()) {
